@@ -6673,7 +6673,7 @@ def test_admin_account_routes_without_starting_browser(
     assert "部分模型冷却" in script.text
     assert "模型限额：" in script.text
     assert "admin.css?v=15" in dashboard.text
-    assert "admin.js?v=22" in dashboard.text
+    assert "admin.js?v=23" in dashboard.text
     assert 'id="collapseAllAccounts"' in dashboard.text
     assert "data-account-collapse" in script.text
     assert "sd2api_collapsed_subaccounts" in script.text
@@ -7855,3 +7855,223 @@ async def test_browser_discover_subaccounts_ignores_client_permission_error_on_a
             "active": False,
         }
     ]
+
+
+@pytest.mark.asyncio
+async def test_refresh_subaccounts_disables_guideline_blocked_subaccount_and_recovers(
+    tmp_path: Path,
+) -> None:
+    store = TaskStore(str(tmp_path / "refresh-account-blocked.db"))
+    store.create_account(account_id="login-a", name="Login A")
+    store.upsert_subaccounts(
+        "login-a",
+        [
+            {
+                "advertiser_id": "sub-a",
+                "name": "Sub A",
+                "seedance_access": True,
+                "credits": 1200,
+            }
+        ],
+    )
+    store.set_subaccount_enabled("login-a", "sub-a", True)
+    pool = BrowserPoolClient(Settings(), store)
+    blocked_message = (
+        "Account has been blocked for excessive community guideline violations. "
+        "Please check your email for more details."
+    )
+
+    class RootClient:
+        async def discover_subaccounts(self) -> list[dict[str, Any]]:
+            return [
+                {
+                    "advertiser_id": "sub-a",
+                    "name": "Sub A",
+                    "account_type": "client",
+                }
+            ]
+
+    class SubClient:
+        blocked = True
+
+        async def account_capabilities(self) -> dict[str, Any]:
+            if self.blocked:
+                raise TikTokUpstreamError(blocked_message, status_code=403, code="403")
+            return {
+                "advertiser_id": "sub-a",
+                "credits": 1200,
+                "credit_frozen": False,
+                "credit_frozen_reason": None,
+                "seedance_access": True,
+            }
+
+    sub_client = SubClient()
+    pool._protocol_client = (  # type: ignore[method-assign]
+        lambda _account_id, advertiser_id=None: (
+            sub_client if advertiser_id else RootClient()
+        )
+    )
+
+    blocked_result = await pool.refresh_subaccounts("login-a", check_access=True)
+    blocked = blocked_result["subaccounts"][0]
+    assert blocked["enabled"] is False
+    assert blocked["account_blocked"] is True
+    assert blocked["account_blocked_reason"] == blocked_message
+    assert blocked["last_error"] == blocked_message
+    assert SUBACCOUNT_REFRESH_ERROR_PREFIX not in blocked["last_error"]
+    assert store.list_events(level="error", category="account") == []
+    warnings = store.list_events(level="warning", category="account")
+    assert len(warnings) == 1
+    assert warnings[0].message == "Subaccount blocked by TikTok and disabled"
+
+    # A repeat refresh while still blocked should not duplicate warning events.
+    await pool.refresh_subaccounts("login-a", check_access=True)
+    assert len(store.list_events(level="warning", category="account")) == 1
+
+    with pytest.raises(TikTokUpstreamError) as enable_error:
+        await pool.set_subaccount_enabled("login-a", "sub-a", enabled=True)
+    assert enable_error.value.code == "subaccount_blocked"
+
+    # If TikTok later unblocks the account, status clears without auto-enabling.
+    sub_client.blocked = False
+    recovered_result = await pool.refresh_subaccounts("login-a", check_access=True)
+    recovered = recovered_result["subaccounts"][0]
+    assert recovered["enabled"] is False
+    assert recovered["account_blocked"] is False
+    assert recovered["account_blocked_reason"] is None
+    assert recovered["last_error"] is None
+
+
+@pytest.mark.asyncio
+async def test_pool_fails_over_and_disables_guideline_blocked_subaccount_on_submission(
+    tmp_path: Path,
+) -> None:
+    store = TaskStore(str(tmp_path / "submit-account-blocked.db"))
+    for account_id, advertiser_id in (("blocked", "sub-blocked"), ("healthy", "sub-healthy")):
+        store.create_account(account_id=account_id, name=account_id)
+        store.update_account(
+            account_id,
+            session_ciphertext="session",
+            session_updated_at=int(time.time()),
+            login_state="logged_in",
+        )
+        store.upsert_subaccounts(
+            account_id,
+            [
+                {
+                    "advertiser_id": advertiser_id,
+                    "name": advertiser_id,
+                    "seedance_access": True,
+                    "credits": 500,
+                }
+            ],
+        )
+        store.set_subaccount_enabled(account_id, advertiser_id, True)
+    pool = BrowserPoolClient(Settings(), store)
+    pool._started_accounts.update({"blocked", "healthy"})
+    blocked_message = (
+        "Account has been blocked for excessive community guideline violations. "
+        "Please check your email for more details."
+    )
+
+    class SubClient:
+        def __init__(self, advertiser_id: str) -> None:
+            self.advertiser_id = advertiser_id
+            self.load = 0
+
+        async def create_text_video(self, *, prompt: str, model: str, duration: int) -> str:
+            if self.advertiser_id == "sub-blocked":
+                raise TikTokUpstreamError(blocked_message, status_code=403, code="403")
+            return "task-healthy"
+
+        def take_created_draft_id(self, task_id: str) -> str | None:
+            return None
+
+    clients = {
+        "sub-blocked": SubClient("sub-blocked"),
+        "sub-healthy": SubClient("sub-healthy"),
+    }
+    pool._protocol_client = (  # type: ignore[method-assign]
+        lambda _account_id, advertiser_id=None: clients[str(advertiser_id)]
+    )
+
+    task_id = await pool.create_text_video(
+        prompt="a sunset over the ocean", model="seedance-2.0", duration=5
+    )
+
+    assert task_id == "task-healthy"
+    blocked_sub = store.list_subaccounts("blocked")[0]
+    assert blocked_sub["enabled"] is False
+    assert blocked_sub["account_blocked"] is True
+    assert blocked_sub["account_blocked_reason"] == blocked_message
+    assert blocked_sub["last_error"] == blocked_message
+    assert pool._subaccount_eligible(blocked_sub) is False
+
+    # Single-prompt policy rejections must not be classified as account blocks.
+    from sd2api.tiktok import is_tiktok_account_blocked
+
+    assert is_tiktok_account_blocked(
+        TikTokUpstreamError("Prompt violates community guidelines", status_code=400)
+    ) is False
+
+
+@pytest.mark.asyncio
+async def test_feishu_notifies_newly_blocked_subaccount_once() -> None:
+    sent: list[str] = []
+
+    class FakeFeishuClient:
+        async def send_text(self, text: str) -> str:
+            sent.append(text)
+            return "msg-id"
+
+    settings = Settings(
+        sd2api_feishu_enabled=True,
+        sd2api_feishu_instance_name="prod-sd2api",
+    )
+    notifier = FeishuNotifier(settings, feishu_client=FakeFeishuClient())  # type: ignore[arg-type]
+    blocked_reason = (
+        "Account has been blocked for excessive community guideline violations. "
+        "Please check your email for more details."
+    )
+
+    baseline = [
+        {
+            "id": "acc-1",
+            "name": "Account 1",
+            "enabled": True,
+            "subaccounts": [
+                {
+                    "advertiser_id": "sub-old",
+                    "name": "Old Blocked",
+                    "account_blocked": True,
+                    "account_blocked_reason": blocked_reason,
+                    "last_error": blocked_reason,
+                },
+                {
+                    "advertiser_id": "sub-new",
+                    "name": "Newly Blocked",
+                    "credits": 880,
+                    "account_blocked": False,
+                    "account_blocked_reason": None,
+                    "last_error": None,
+                },
+            ],
+        }
+    ]
+    await notifier.check_accounts(baseline)
+    assert sent == []
+
+    baseline[0]["subaccounts"][1].update(
+        account_blocked=True,
+        account_blocked_reason=blocked_reason,
+        last_error=blocked_reason,
+    )
+    await notifier.check_accounts(baseline)
+    assert len(sent) == 1
+    assert "[sd2api] 子账号因违规被封禁" in sent[0]
+    assert "AIO：sub-new" in sent[0]
+    assert "已自动移出调度" in sent[0]
+    assert "子账号刷新连续失败" not in sent[0]
+
+    await notifier.check_accounts(baseline)
+    assert len(sent) == 1
