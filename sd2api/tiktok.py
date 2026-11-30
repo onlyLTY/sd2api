@@ -67,6 +67,13 @@ RPM_RATE_LIMIT_MARKERS = (
     "endpointaccountrpmratelimitexceeded",
     "requests per minute",
 )
+ACCOUNT_BLOCKED_MARKERS = (
+    "account has been blocked",
+    "account is blocked",
+    "account has been suspended",
+    "account has been banned",
+    "excessive community guideline violations",
+)
 
 
 class TikTokUpstreamError(RuntimeError):
@@ -151,6 +158,12 @@ def is_tiktok_authentication_error(exc: BaseException) -> bool:
     if code in AUTHENTICATION_ERROR_CODES:
         return True
     return any(marker in code or marker in message for marker in AUTHENTICATION_ERROR_MARKERS)
+
+
+def is_tiktok_account_blocked(exc: BaseException) -> bool:
+    """Recognize subaccounts blocked by TikTok for guideline/policy violations."""
+    message = str(exc).strip().lower()
+    return any(marker in message for marker in ACCOUNT_BLOCKED_MARKERS)
 
 
 def is_tiktok_rpm_rate_limit(
