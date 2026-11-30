@@ -33,6 +33,7 @@ from .tiktok import (
     TikTokUpstreamError,
     _created_task_ids,
     _first,
+    is_tiktok_authentication_error,
 )
 from .uploads import StagedMedia
 
@@ -783,16 +784,20 @@ class BrowserTikTokClient:
         raise RuntimeError("Could not open the TikTok subaccount menu")
 
     async def _discover_subaccounts(self, page: Page) -> list[dict[str, Any]]:
-        account_list, account_info = await asyncio.gather(
-            self._api_json("GET", ACCOUNT_LIST_PATH),
-            self._api_json("GET", ACCOUNT_INFO_PATH),
-        )
+        account_list = await self._api_json("GET", ACCOUNT_LIST_PATH)
         accounts = account_list.get("accounts")
         if not isinstance(accounts, list) or not accounts:
             raise RuntimeError("TikTok did not return any Client or Partner accounts")
-        active_id = str(
-            ((account_info.get("account") or {}).get("aioClientID")) or ""
-        )
+        active_id = ""
+        try:
+            account_info = await self._api_json("GET", ACCOUNT_INFO_PATH)
+        except TikTokUpstreamError as exc:
+            if is_tiktok_authentication_error(exc):
+                raise
+        else:
+            active_id = str(
+                ((account_info.get("account") or {}).get("aioClientID")) or ""
+            )
         result: list[dict[str, Any]] = []
         for account in accounts:
             if not isinstance(account, dict):

@@ -7587,3 +7587,271 @@ async def test_protocol_client_recycles_only_when_idle() -> None:
     assert await client.recycle_if_idle(300, now=time.monotonic() + 301) is True
     assert isinstance(underlying, httpx.AsyncClient)
     assert underlying.is_closed
+
+
+@pytest.mark.asyncio
+async def test_protocol_root_validate_uses_account_list_without_client_context_cookie() -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.url.path.endswith("ClientGetAccountInfo"):
+            return httpx.Response(
+                200,
+                json={
+                    "BaseResp": {
+                        "StatusCode": 10001,
+                        "StatusMessage": "client permission check failure",
+                    }
+                },
+            )
+        assert request.url.path.endswith("ClientGetAccountList")
+        assert "s_aio_client_id" not in request.headers.get("cookie", "")
+        return httpx.Response(
+            200,
+            json={
+                "BaseResp": {"StatusCode": 0},
+                "accounts": [
+                    {
+                        "aioClientID": "7668593711596617729",
+                        "profileName": "Partner",
+                        "accountType": 3,
+                    }
+                ],
+            },
+        )
+
+    client = ProtocolTikTokClient(
+        Settings(),
+        protocol_session(),
+        account_id="account-a",
+        transport=httpx.MockTransport(handler),
+    )
+    payload = await client.validate()
+    await client.close()
+
+    assert len(requests) == 1
+    assert requests[0].url.path == "/CreativeOne/Client/ClientGetAccountList"
+    assert payload["accounts"][0]["aioClientID"] == "7668593711596617729"
+
+
+@pytest.mark.asyncio
+async def test_protocol_discover_subaccounts_succeeds_without_client_account_info() -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.url.path.endswith("ClientGetAccountInfo"):
+            return httpx.Response(
+                200,
+                json={
+                    "BaseResp": {
+                        "StatusCode": 10001,
+                        "StatusMessage": "client permission check failure",
+                    }
+                },
+            )
+        assert request.url.path.endswith("ClientGetAccountList")
+        assert "s_aio_client_id" not in request.headers.get("cookie", "")
+        return httpx.Response(
+            200,
+            json={
+                "BaseResp": {"StatusCode": 0},
+                "accounts": [
+                    {
+                        "aioClientID": "7668593711596617729",
+                        "profileName": "Partner",
+                        "accountType": 3,
+                    },
+                    {
+                        "aioClientID": "7668491362075033608",
+                        "profileName": "Client",
+                        "accountType": 1,
+                    },
+                ],
+            },
+        )
+
+    session = ProtocolSession.from_dict(
+        {
+            "version": 3,
+            "captured_at": 1,
+            "device_id": "device-123",
+            "fp_id": "0123456789abcdef0123456789abcdef",
+            "user_agent": "Protocol Test Browser",
+            "cookies": [
+                {
+                    "name": "sessionid_ads",
+                    "value": "session-value",
+                    "domain": ".tiktok.com",
+                    "path": "/",
+                },
+                {
+                    "name": "s_aio_client_id",
+                    "value": "7668593711596617729",
+                    "domain": ".tiktok.com",
+                    "path": "/",
+                },
+            ],
+        }
+    )
+    client = ProtocolTikTokClient(
+        Settings(),
+        session,
+        account_id="account-a",
+        transport=httpx.MockTransport(handler),
+    )
+    discovered = await client.discover_subaccounts()
+    await client.close()
+
+    assert [req.url.path for req in requests] == [
+        "/CreativeOne/Client/ClientGetAccountList"
+    ]
+    assert discovered == [
+        {
+            "advertiser_id": "7668593711596617729",
+            "name": "Partner",
+            "account_type": "partner",
+            "active": True,
+        },
+        {
+            "advertiser_id": "7668491362075033608",
+            "name": "Client",
+            "account_type": "client",
+            "active": False,
+        },
+    ]
+
+
+@pytest.mark.asyncio
+async def test_pool_capture_protocol_session_succeeds_without_s_aio_client_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = TaskStore(str(tmp_path / "capture-no-client-cookie.db"))
+    pool = BrowserPoolClient(
+        Settings(sd2api_admin_key="test-admin-key-at-least-16-characters"),
+        store,
+    )
+    account = await pool.add_account(
+        account_id=None,
+        name="Fresh Login",
+        username="fresh@example.com",
+        password="secret-password",
+        start=False,
+    )
+
+    class Worker:
+        async def export_protocol_session(self, *, bootstrap_identity: bool = True):
+            return {
+                "version": 3,
+                "captured_at": 1,
+                "device_id": "device-123",
+                "fp_id": "0123456789abcdef0123456789abcdef",
+                "user_agent": "Protocol Test Browser",
+                "cookies": [
+                    {
+                        "name": "sessionid_ads",
+                        "value": "session-value",
+                        "domain": ".tiktok.com",
+                        "path": "/",
+                    }
+                ],
+            }
+
+    seen_paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_paths.append(request.url.path)
+        if request.url.path.endswith("ClientGetAccountInfo"):
+            return httpx.Response(
+                200,
+                json={
+                    "BaseResp": {
+                        "StatusCode": 10001,
+                        "StatusMessage": "client permission check failure",
+                    }
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "BaseResp": {"StatusCode": 0},
+                "accounts": [
+                    {
+                        "aioClientID": "7668593711596617729",
+                        "profileName": "Partner",
+                        "accountType": 3,
+                    }
+                ],
+            },
+        )
+
+    original_cls = ProtocolTikTokClient
+    transport = httpx.MockTransport(handler)
+    monkeypatch.setattr(
+        "sd2api.browser_pool.ProtocolTikTokClient",
+        lambda settings, session, *, account_id, advertiser_id=None: original_cls(
+            settings,
+            session,
+            account_id=account_id,
+            advertiser_id=advertiser_id,
+            transport=transport,
+        ),
+    )
+
+    session = await pool._capture_protocol_session(
+        account["id"], Worker(), validate=True  # type: ignore[arg-type]
+    )
+
+    assert session.cookie_value("sessionid_ads") == "session-value"
+    assert seen_paths == ["/CreativeOne/Client/ClientGetAccountList"]
+    updated = store.get_account(account["id"])
+    assert updated is not None
+    assert updated["session_available"] is True
+    assert updated["last_error"] is None
+
+
+@pytest.mark.asyncio
+async def test_browser_discover_subaccounts_ignores_client_permission_error_on_account_info(
+    tmp_path: Path,
+) -> None:
+    class Page:
+        url = "https://ads.tiktok.com/creative/creativestudio/image-to-video"
+
+        @staticmethod
+        def is_closed() -> bool:
+            return False
+
+    class PermissionFailureClient(BrowserTikTokClient):
+        async def _api_json(self, method, path, *, data=None):
+            if path.endswith("ClientGetAccountList"):
+                return {
+                    "accounts": [
+                        {
+                            "aioClientID": "7668593711596617729",
+                            "profileName": "Partner",
+                            "accountType": 3,
+                        }
+                    ]
+                }
+            if path.endswith("ClientGetAccountInfo"):
+                raise TikTokUpstreamError(
+                    "client permission check failure",
+                    status_code=502,
+                    code="tiktok_control_api_error",
+                )
+            raise AssertionError(path)
+
+    client = PermissionFailureClient(
+        Settings(sd2api_browser_profile=str(tmp_path / "perm-fail")),
+        account_id="perm-fail",
+    )
+    discovered = await client._discover_subaccounts(Page())  # type: ignore[arg-type]
+    assert discovered == [
+        {
+            "advertiser_id": "7668593711596617729",
+            "name": "Partner",
+            "account_type": "partner",
+            "active": False,
+        }
+    ]
