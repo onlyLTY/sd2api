@@ -150,7 +150,7 @@ class ProtocolSession:
         jar = httpx.Cookies()
         for item in self.cookies:
             name = str(item.get("name") or "")
-            if not name or (advertiser_id and name == ACCOUNT_CONTEXT_COOKIE):
+            if not name or name == ACCOUNT_CONTEXT_COOKIE:
                 continue
             value = str(item.get("value") or "")
             domain = str(item.get("domain") or ".tiktok.com")
@@ -401,9 +401,7 @@ class ProtocolTikTokClient:
         cookies = CurlCookies()
         for item in self.session.cookies:
             name = str(item.get("name") or "")
-            if not name or (
-                self.advertiser_id and name == ACCOUNT_CONTEXT_COOKIE
-            ):
+            if not name or name == ACCOUNT_CONTEXT_COOKIE:
                 continue
             cookies.set(
                 name,
@@ -635,7 +633,11 @@ class ProtocolTikTokClient:
         return payload
 
     async def validate(self) -> dict[str, Any]:
-        return await self._read_request_with_retry("GET", ACCOUNT_INFO_PATH)
+        # ClientGetAccountInfo requires an authorized s_aio_client_id cookie,
+        # which may not be initialized right after login or may reference a
+        # stale subaccount. Validate parent sessions with the user-scoped list.
+        path = ACCOUNT_INFO_PATH if self.advertiser_id else ACCOUNT_LIST_PATH
+        return await self._read_request_with_retry("GET", path)
 
     async def _read_request_with_retry(
         self,
@@ -694,19 +696,16 @@ class ProtocolTikTokClient:
         )
 
     async def discover_subaccounts(self) -> list[dict[str, Any]]:
-        account_list, account_info = await asyncio.gather(
-            self._read_request_with_retry("GET", ACCOUNT_LIST_PATH),
-            self._read_request_with_retry("GET", ACCOUNT_INFO_PATH),
-        )
+        account_list = await self._read_request_with_retry("GET", ACCOUNT_LIST_PATH)
         list_data = _unwrap_data(account_list)
-        info_data = _unwrap_data(account_info)
         accounts = (
             list_data.get("accounts") if isinstance(list_data, dict) else None
         ) or account_list.get("accounts")
-        active_account = (
-            info_data.get("account") if isinstance(info_data, dict) else None
-        ) or account_info.get("account") or {}
-        active_id = str(active_account.get("aioClientID") or "")
+        active_id = str(
+            self.advertiser_id
+            or self.session.cookie_value(ACCOUNT_CONTEXT_COOKIE)
+            or ""
+        )
         if not isinstance(accounts, list) or not accounts:
             raise TikTokUpstreamError(
                 "TikTok did not return any Client or Partner accounts",
