@@ -60,6 +60,7 @@ from . import __version__
 logger = logging.getLogger("sd2api")
 TERMINAL_RPM_MAX_RETRIES = 2
 TERMINAL_DAILY_QUOTA_MAX_RETRIES = 2
+TERMINAL_CREDIT_INSUFFICIENT_MAX_RETRIES = 3
 TERMINAL_RESOURCE_UNAVAILABLE_MAX_RETRIES = 3
 BROWSER_TASK_RECOVERY_MAX_RETRIES = 3
 store = TaskStore(settings.sd2api_database)
@@ -494,7 +495,14 @@ async def refresh(record: TaskRecord, *, force: bool = False) -> TaskRecord:
     if (
         record.status == "failed"
         and isinstance(client, BrowserPoolClient)
-        and client.is_terminal_daily_quota_error(record.error_code, record.error_message)
+        and (
+            client.is_terminal_daily_quota_error(
+                record.error_code, record.error_message
+            )
+            or client.is_terminal_credit_insufficient_error(
+                record.error_code, record.error_message
+            )
+        )
     ):
         return record
     if (
@@ -662,6 +670,50 @@ async def refresh(record: TaskRecord, *, force: bool = False) -> TaskRecord:
                 return current
         upstream.error_code = UPSTREAM_UNAVAILABLE_CODE
         upstream.error_message = UPSTREAM_UNAVAILABLE_MESSAGE
+
+    if (
+        upstream.status == "failed"
+        and record.status in {"queued", "running"}
+        and isinstance(client, BrowserPoolClient)
+        and client.is_terminal_credit_insufficient_error(
+            upstream.error_code, upstream.error_message
+        )
+    ):
+        retried = await client.retry_task_after_credit_insufficient(
+            record,
+            reason=upstream.error_message
+            or upstream.error_code
+            or "CREDIT_INSUFFICIENT: insufficient credits",
+            max_retries=TERMINAL_CREDIT_INSUFFICIENT_MAX_RETRIES,
+        )
+        if retried is not None:
+            audit_event(
+                "warning",
+                "video",
+                "生成阶段子账号 Credits 不足，已重新排队换号",
+                account_id=record.account_id,
+                task_id=record.id,
+                details={
+                    "advertiser_id": record.advertiser_id,
+                    "upstream_task_id": record.upstream_task_id,
+                    "model": record.model,
+                    "retry": (retried.submission_payload or {}).get(
+                        "terminal_credit_insufficient_retries"
+                    ),
+                    "max_retries": TERMINAL_CREDIT_INSUFFICIENT_MAX_RETRIES,
+                    "error_code": upstream.error_code,
+                    "error_message": upstream.error_message,
+                },
+            )
+            if submission_dispatcher is not None:
+                submission_dispatcher.wake()
+            return retried
+        current = store.get(record.id)
+        if current is not None and (
+            current.status not in {"queued", "running"}
+            or current.upstream_task_id != record.upstream_task_id
+        ):
+            return current
 
     if (
         upstream.status == "failed"
