@@ -45,10 +45,13 @@ from .tiktok import (
     TikTokUpstreamError,
     UPSTREAM_UNAVAILABLE_CODE,
     UPSTREAM_UNAVAILABLE_MESSAGE,
+    is_reference_only_model,
     is_tiktok_authentication_error,
     is_tiktok_resource_unavailable,
     is_tiktok_rpm_rate_limit,
     is_tiktok_transient_error,
+    summarize_media_kinds,
+    validate_reference_media_kinds,
 )
 from .uploads import StagedMedia, UploadManager
 from . import __version__
@@ -170,7 +173,7 @@ SEEDANCE_CREATE_DESCRIPTION = """
 
 | 参数 | 当前行为 |
 |---|---|
-| `model` | T2V / I2V 支持 `seedance-2.0`、`seedance-2.5`；R2V 还支持 `seedance-2.0-mini`、`seedance-2.0-fast`。 |
+| `model` | T2V / I2V 支持 `seedance-2.0`、`seedance-2.5`；R2V 还支持 `seedance-2.0-mini`、`seedance-2.0-fast`（仅参考生视频，至少需要 1 张图片或 1 个视频）。 |
 | `duration` | **真实生效**；支持 4–15 秒的任意整数。Credits 按 TikTok 的当前模型定价计算。 |
 | `ratio` / `resolution` | 仅兼容记录和回显，**不会发送给 TikTok**，不能改变实际画幅或分辨率。 |
 | `seed` / `camera_fixed` / `watermark` / `generate_audio` | 仅兼容接收，**不会发送给 TikTok**。 |
@@ -187,9 +190,9 @@ OPENAI_CREATE_DESCRIPTION = """
 - `seconds` 是唯一可控的视频规格参数：支持 **4–15 秒**的任意整数。
 - `size` 只为 OpenAI SDK 兼容而保存和回显，**不会发送给 TikTok**；当前实测输出固定为竖屏 `720 × 1280`。
 - `sora-2` 是本服务映射到 Dreamina Seedance 2.0 的兼容别名，并非 OpenAI Sora。
-- T2V / I2V 支持 `seedance-2.0`、`seedance-2.5`；Mini / Fast 始终通过 R2V 上游接口提交，即使未提供参考素材。
+- T2V / I2V 支持 `seedance-2.0`、`seedance-2.5`；`seedance-2.0-mini` / `seedance-2.0-fast` 仅支持 R2V，必须提供至少 1 张图片或 1 个视频参考（纯文本请显式使用 `seedance-2.0` 或 `sora-2`）。
 - JSON 的 `input_reference` 或 multipart 的同名文件用于单首帧 I2V。
-- JSON 的 `references` 或 multipart 的 `reference_media` 用于 R2V；最多 9 张图片、3 个视频、3 段音频。Mini / Fast 可不提供素材，上游是否接受由 Seedance 决定。
+- JSON 的 `references` 或 multipart 的 `reference_media` 用于 R2V；最多 9 张图片、3 个视频、3 段音频，且必须至少包含 1 张图片或 1 个视频（音频仅可附加）。
 - 若已提交的生成任务返回明确的账号 RPM 限制，服务会短时冷却该子账号并自动换号重提，最多两次；本地 `video_*` ID 保持不变。
 """
 
@@ -285,7 +288,7 @@ OPENAI_JSON_CREATE_SCHEMA: dict[str, Any] = {
                 "seedance-2.0-mini",
                 "seedance-2.0-fast",
             ],
-            "description": "模型名。Mini 和 Fast 始终通过 R2V 接口提交，references 可以为空；sora-2 映射到 Seedance 2.0。",
+            "description": "模型名。Mini 和 Fast 仅支持 R2V，需至少提供 1 张图片或 1 个视频参考；纯文本请使用 seedance-2.0 或 sora-2。",
         },
         "seconds": {
             "type": "integer",
@@ -335,7 +338,7 @@ OPENAI_MULTIPART_CREATE_SCHEMA: dict[str, Any] = {
                 "seedance-2.0-mini",
                 "seedance-2.0-fast",
             ],
-            "description": "Mini 和 Fast 始终通过 R2V 接口提交，reference_media 可以为空。",
+            "description": "Mini 和 Fast 仅支持 R2V，需至少上传 1 张图片或 1 个视频参考；纯文本请使用 seedance-2.0 或 sora-2。",
         },
         "seconds": {
             "type": "integer",
@@ -1616,13 +1619,16 @@ async def create_seedance_video(
     ),
 ) -> dict[str, Any]:
     mode = body.generation_mode
-    if mode == "text" and body.model.lower() in REFERENCE_ONLY_MODELS:
+    if mode == "text" and is_reference_only_model(body.model):
         mode = "reference"
     if mode == "first_last":
         raise HTTPException(
             status_code=501,
             detail="Strict first-and-last-frame mode is not implemented yet; use role=reference_image for Reference to video",
         )
+    media_kinds = [kind for kind, _url, _role in body.media]
+    if mode == "reference":
+        ensure_reference_media_kinds(media_kinds, model=body.model)
     if mode != "text" and not isinstance(client, (BrowserTikTokClient, BrowserPoolClient)):
         raise HTTPException(
             status_code=501,
@@ -1677,6 +1683,7 @@ async def create_seedance_video(
             else None
         ),
     )
+    requested_media_counts = summarize_media_kinds(media_kinds)
     audit_event(
         "info",
         "video",
@@ -1687,6 +1694,8 @@ async def create_seedance_video(
             "mode": mode,
             "model": upstream_model_name(record.model),
             "duration": record.seconds,
+            "requested_media_counts": requested_media_counts,
+            "empty_media": requested_media_counts["total"] == 0,
         },
     )
     return seedance_task(record)
@@ -1834,20 +1843,17 @@ def reference_content_kind(
     return "audio"
 
 
+def ensure_reference_media_kinds(
+    kinds: list[str], *, model: str | None = None
+) -> dict[str, int]:
+    try:
+        return validate_reference_media_kinds(kinds, model=model)
+    except TikTokUpstreamError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+
 def validate_reference_media(media: list[StagedMedia]) -> None:
-    images = sum(item.kind == "image" for item in media)
-    videos = sum(item.kind == "video" for item in media)
-    audios = sum(item.kind == "audio" for item in media)
-    if media and not (images or videos):
-        raise HTTPException(
-            status_code=422,
-            detail="Reference to video requires at least one image or video",
-        )
-    if images > 9 or videos > 3 or audios > 3:
-        raise HTTPException(
-            status_code=422,
-            detail="Reference limits are 9 images, 3 videos, and 3 audio clips",
-        )
+    ensure_reference_media_kinds([item.kind for item in media])
 
 
 @app.post(
@@ -1956,33 +1962,28 @@ async def create_openai_video(request: Request) -> dict[str, Any]:
                 status_code=422,
                 detail="input_reference and references/reference_media are mutually exclusive",
             )
-        has_media = bool(
-            input_image or body.input_reference or reference_media or body.references
+        has_input_image = bool(input_image or body.input_reference)
+        reference_kinds = [item.kind for item in reference_media] + [
+            reference_content_kind(item) for item in body.references
+        ]
+        all_media_kinds = (["image"] if has_input_image else []) + reference_kinds
+        has_media = bool(all_media_kinds)
+        mode = (
+            "reference"
+            if reference_kinds or is_reference_only_model(body.model)
+            else "image"
+            if has_input_image
+            else "text"
         )
-        if has_media and not isinstance(
+        if mode == "reference":
+            ensure_reference_media_kinds(all_media_kinds, model=body.model)
+        if (has_media or mode == "reference") and not isinstance(
             client, (BrowserTikTokClient, BrowserPoolClient)
         ):
             raise HTTPException(
                 status_code=501,
                 detail="Image and reference video modes require SD2API_MODE=browser or browser_pool",
             )
-        reference_kinds = [item.kind for item in reference_media] + [
-            reference_content_kind(item) for item in body.references
-        ]
-        if reference_kinds:
-            images = reference_kinds.count("image")
-            videos = reference_kinds.count("video")
-            audios = reference_kinds.count("audio")
-            if not (images or videos):
-                raise HTTPException(
-                    status_code=422,
-                    detail="Reference to video requires at least one image or video",
-                )
-            if images > 9 or videos > 3 or audios > 3:
-                raise HTTPException(
-                    status_code=422,
-                    detail="Reference limits are 9 images, 3 videos, and 3 audio clips",
-                )
         if (
             store.count_tasks(
                 status=("queued", "running"),
@@ -2022,13 +2023,7 @@ async def create_openai_video(request: Request) -> dict[str, Any]:
         }
         for item in body.references
     )
-    mode = (
-        "reference"
-        if reference_kinds or body.model.lower() in REFERENCE_ONLY_MODELS
-        else "image"
-        if media_payload
-        else "text"
-    )
+    requested_media_counts = summarize_media_kinds(all_media_kinds)
     try:
         record = store.create_submission(
             task_id="video_" + secrets.token_hex(16),
@@ -2064,6 +2059,8 @@ async def create_openai_video(request: Request) -> dict[str, Any]:
             "mode": mode,
             "model": upstream_model_name(record.model),
             "duration": record.seconds,
+            "requested_media_counts": requested_media_counts,
+            "empty_media": requested_media_counts["total"] == 0,
         },
     )
     return openai_video(record)
