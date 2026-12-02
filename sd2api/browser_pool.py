@@ -700,8 +700,30 @@ class BrowserPoolClient:
         reason = (message or "").strip().lower().partition(":")[0].rstrip()
         return code == "10040104" or reason == "user generation day limit"
 
+    @staticmethod
+    def is_terminal_credit_insufficient_error(
+        code: str | None, message: str | None
+    ) -> bool:
+        normalized_code = str(code or "").strip()
+        if normalized_code == "10044200":
+            return True
+        text = (message or "").strip().lower()
+        reason = text.partition(":")[0].rstrip()
+        return (
+            reason
+            in {
+                "credit_insufficient",
+                "insufficientcredits",
+                "insufficient credits",
+            }
+            or "credit_insufficient" in text
+            or "insufficient credit" in text
+        )
+
     def _is_daily_quota_error(self, exc: TikTokUpstreamError) -> bool:
-        if self._is_daily_quota_code(exc.code):
+        if self._is_daily_quota_code(exc.code) or self.is_terminal_credit_insufficient_error(
+            exc.code, str(exc)
+        ):
             return True
         text = f"{exc.code} {exc}".lower()
         markers = (
@@ -770,6 +792,56 @@ class BrowserPoolClient:
             if retry_count >= max_retries:
                 return None
             payload["terminal_daily_quota_retries"] = retry_count + 1
+            return self.store.retry_submitted_task(
+                current.id,
+                expected_upstream_task_id=current.upstream_task_id,
+                payload=payload,
+            )
+
+    async def retry_task_after_credit_insufficient(
+        self, record: TaskRecord, *, reason: str, max_retries: int
+    ) -> TaskRecord | None:
+        async with self._scheduler_lock:
+            current = self.store.get(record.id)
+            if (
+                current is None
+                or current.status not in {"queued", "running"}
+                or current.submission_status != "submitted"
+                or current.upstream_task_id != record.upstream_task_id
+                or not current.upstream_task_id
+                or not current.account_id
+                or not current.advertiser_id
+            ):
+                return None
+            # Block the exhausted subaccount/model before waking the dispatcher,
+            # under its scheduling lock, so the retried submission picks another
+            # subaccount immediately.
+            blocked_until = self._block_daily_quota(
+                current.account_id, current.advertiser_id, current.model, reason
+            )
+            self.store.add_event(
+                level="warning",
+                category="account",
+                message="Subaccount model blocked after insufficient credits",
+                account_id=current.account_id,
+                task_id=current.id,
+                details={
+                    "advertiser_id": current.advertiser_id,
+                    "model": self._model_key(current.model),
+                    "blocked_until": blocked_until,
+                    "upstream_task_id": current.upstream_task_id,
+                    "reason": reason,
+                },
+            )
+            if current.submission_payload is None:
+                return None
+            payload = dict(current.submission_payload)
+            retry_count = int(
+                payload.get("terminal_credit_insufficient_retries") or 0
+            )
+            if retry_count >= max_retries:
+                return None
+            payload["terminal_credit_insufficient_retries"] = retry_count + 1
             return self.store.retry_submitted_task(
                 current.id,
                 expected_upstream_task_id=current.upstream_task_id,
