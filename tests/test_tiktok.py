@@ -32,7 +32,12 @@ from sd2api.browser_pool import (
 )
 from sd2api.models import OpenAICreateVideoRequest, SeedanceCreateRequest, UpstreamTask
 from sd2api.maintenance import TaskMaintenance
-from sd2api.protocol import ProtocolSession, ProtocolTikTokClient, _sign_gateway_request
+from sd2api.protocol import (
+    ProtocolSession,
+    ProtocolTikTokClient,
+    UploadedMedia,
+    _sign_gateway_request,
+)
 from sd2api.security import CredentialError, CredentialVault
 from sd2api.store import TaskStore
 from sd2api.submissions import VideoSubmissionDispatcher
@@ -1740,17 +1745,22 @@ def test_openai_route_accepts_json_and_multipart(tmp_path: Path, monkeypatch: py
     assert first.json()["id"] == repeated.json()["id"]
 
 
-def test_empty_fast_request_is_queued_as_reference_video(
+def test_empty_fast_and_mini_requests_are_rejected_before_queueing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import sd2api.main as main
 
     class FakeBrowserClient:
         calls: list[dict[str, object]] = []
+        text_calls: list[dict[str, object]] = []
 
         async def create_reference_video(self, **kwargs: object) -> str:
             self.calls.append(kwargs)
             return "fast-reference-task"
+
+        async def create_text_video(self, **kwargs: object) -> str:
+            self.text_calls.append(kwargs)
+            return "standard-text-task"
 
     fake = FakeBrowserClient()
     monkeypatch.setattr(main, "BrowserTikTokClient", FakeBrowserClient)
@@ -1764,7 +1774,7 @@ def test_empty_fast_request_is_queued_as_reference_video(
     api = TestClient(main.app)
     headers = {"Authorization": f"Bearer {main.settings.sd2api_api_key}"}
 
-    response = api.post(
+    empty_json = api.post(
         "/v1/videos",
         headers=headers,
         json={
@@ -1774,12 +1784,51 @@ def test_empty_fast_request_is_queued_as_reference_video(
             "references": [],
         },
     )
+    assert empty_json.status_code == 422
+    assert "reference-to-video only" in empty_json.json()["detail"]
 
-    assert response.status_code == 202
-    task_id = response.json()["id"]
-    queued = main.store.get(task_id)
+    empty_multipart = api.post(
+        "/v1/videos",
+        headers=headers,
+        data={
+            "model": "seedance-2.0-mini",
+            "prompt": "Create a mini product video without reference media",
+            "seconds": "5",
+        },
+    )
+    assert empty_multipart.status_code == 422
+    assert "reference-to-video only" in empty_multipart.json()["detail"]
+
+    audio_only_multipart = api.post(
+        "/v1/videos",
+        headers=headers,
+        data={
+            "model": "seedance-2.0-fast",
+            "prompt": "Audio only reference should fail",
+            "seconds": "5",
+        },
+        files=[("reference_media", ("tone.wav", wav_bytes(), "audio/wav"))],
+    )
+    assert audio_only_multipart.status_code == 422
+    assert main.store.list() == []
+
+    video_only_multipart = api.post(
+        "/v1/videos",
+        headers=headers,
+        data={
+            "model": "seedance-2.0-fast",
+            "prompt": "Single reference video should be accepted",
+            "seconds": "5",
+        },
+        files=[("reference_media", ("motion.mp4", mp4_bytes(), "video/mp4"))],
+    )
+    assert video_only_multipart.status_code == 202
+    video_task_id = video_only_multipart.json()["id"]
+    queued = main.store.get(video_task_id)
     assert queued is not None
-    assert queued.submission_payload == {"mode": "reference", "media": []}
+    assert queued.submission_payload is not None
+    assert queued.submission_payload["mode"] == "reference"
+    assert [item["kind"] for item in queued.submission_payload["media"]] == ["video"]
 
     dispatcher = VideoSubmissionDispatcher(
         store=main.store,
@@ -1788,20 +1837,35 @@ def test_empty_fast_request_is_queued_as_reference_video(
         concurrency=1,
         audit=lambda *args, **kwargs: None,
     )
-    asyncio.run(dispatcher._submit(task_id))
+    asyncio.run(dispatcher._submit(video_task_id))
+    assert len(fake.calls) == 1
+    assert fake.calls[0]["model"] == "seedance-2.0-fast"
+    assert [item.kind for item in fake.calls[0]["media"]] == ["video"]
+    assert main.store.get(video_task_id).upstream_task_id == "fast-reference-task"
 
-    assert fake.calls == [
+    standard_text = api.post(
+        "/v1/videos",
+        headers=headers,
+        json={
+            "model": "sora-2",
+            "prompt": "Plain text video uses standard model",
+            "seconds": 4,
+        },
+    )
+    assert standard_text.status_code == 202
+    text_task_id = standard_text.json()["id"]
+    asyncio.run(dispatcher._submit(text_task_id))
+    assert fake.text_calls == [
         {
-            "prompt": "Create a fast product video without reference media",
-            "model": "seedance-2.0-fast",
-            "duration": 5,
-            "media": [],
+            "prompt": "Plain text video uses standard model",
+            "model": "sora-2",
+            "duration": 4,
         }
     ]
-    assert main.store.get(task_id).upstream_task_id == "fast-reference-task"
+    assert main.store.get(text_task_id).upstream_task_id == "standard-text-task"
 
 
-def test_seedance_empty_mini_request_uses_reference_video(
+def test_seedance_empty_mini_and_fast_requests_are_rejected(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import sd2api.main as main
@@ -1825,26 +1889,81 @@ def test_seedance_empty_mini_request_uses_reference_video(
     api = TestClient(main.app)
     headers = {"Authorization": f"Bearer {main.settings.sd2api_api_key}"}
 
-    response = api.post(
-        "/api/v3/contents/generations/tasks",
-        headers=headers,
-        json={
-            "model": "seedance-2.0-mini",
-            "content": [{"type": "text", "text": "Create a compact product video"}],
-            "duration": 5,
-        },
+    for model in ("seedance-2.0-mini", "seedance-2.0-fast"):
+        response = api.post(
+            "/api/v3/contents/generations/tasks",
+            headers=headers,
+            json={
+                "model": model,
+                "content": [{"type": "text", "text": "Create a compact product video"}],
+                "duration": 5,
+            },
+        )
+        assert response.status_code == 422
+        assert "reference-to-video only" in response.json()["detail"]
+
+    assert fake.calls == []
+
+
+def test_submission_dispatcher_rejects_legacy_empty_r2v_task_with_sanitized_diagnostics(
+    tmp_path: Path,
+) -> None:
+    task_store = TaskStore(str(tmp_path / "legacy-empty-r2v.db"))
+    upload_manager = UploadManager(Settings(sd2api_upload_dir=str(tmp_path / "uploads")))
+    task_store.create_submission(
+        task_id="video_legacy_empty_fast",
+        model="seedance-2.0-fast",
+        prompt="Secret prompt text that must not appear in diagnostics",
+        seconds=4,
+        size="720x1280",
+        api_key_mask="AX***E5",
+        idempotency_key_hash=None,
+        payload={"mode": "reference", "media": []},
     )
 
-    assert response.status_code == 200
-    assert response.json()["id"] == "mini-reference-task"
-    assert fake.calls == [
-        {
-            "prompt": "Create a compact product video",
-            "model": "seedance-2.0-mini",
-            "duration": 5,
-            "media": [],
-        }
-    ]
+    class NeverCalledClient:
+        async def create_reference_video(self, **kwargs: object) -> str:
+            raise AssertionError("Upstream client must not be called for empty R2V task")
+
+    audit_calls: list[dict[str, Any]] = []
+    dispatcher = VideoSubmissionDispatcher(
+        store=task_store,
+        uploads=upload_manager,
+        client=NeverCalledClient(),
+        concurrency=1,
+        audit=lambda *args, **kwargs: audit_calls.append({"args": args, **kwargs}),
+    )
+
+    asyncio.run(dispatcher._submit("video_legacy_empty_fast"))
+
+    failed = task_store.get("video_legacy_empty_fast")
+    assert failed is not None
+    assert failed.status == "failed"
+    assert failed.submission_status == "failed"
+    assert failed.submission_payload is None
+    assert failed.error_code == "visual_reference_required"
+    assert "reference-to-video only" in (failed.error_message or "")
+
+    assert len(audit_calls) == 1
+    details = audit_calls[0]["details"]
+    assert details["error_code"] == "visual_reference_required"
+    assert details["mode"] == "reference"
+    assert details["model"] == "seedance-2.0-fast"
+    assert details["requested_media_counts"] == {
+        "image": 0,
+        "video": 0,
+        "audio": 0,
+        "total": 0,
+    }
+    assert details["staged_media_counts"] == {
+        "image": 0,
+        "video": 0,
+        "audio": 0,
+        "total": 0,
+    }
+    assert details["empty_media"] is True
+    assert details["execution_path"] == "submission_validation"
+    assert "Secret prompt" not in json.dumps(details)
 
 
 def test_openai_multipart_image_routes_to_image_video(
@@ -2480,6 +2599,11 @@ async def test_protocol_http_error_preserves_upstream_code_and_message() -> None
             '{"BaseResp":{"StatusCode":"daily-quota-code",'
             '"StatusMessage":"Daily generation limit reached"}}'
         ),
+        "upstream_model_id": "5000005",
+        "execution_path": "protocol_t2v",
+        "requested_media_counts": {"image": 0, "video": 0, "audio": 0, "total": 0},
+        "uploaded_media_counts": {"image": 0, "video": 0, "audio": 0, "total": 0},
+        "empty_media": True,
     }
 
 
@@ -4178,7 +4302,11 @@ async def test_protocol_reference_request_uses_image_video_audio_mentions(
 
 
 @pytest.mark.asyncio
-async def test_protocol_fast_reference_request_allows_empty_media() -> None:
+async def test_protocol_fast_reference_request_accepts_video_only_and_persists_draft_id(
+    tmp_path: Path,
+) -> None:
+    video = tmp_path / "reference.mp4"
+    video.write_bytes(mp4_bytes())
     captured: dict[str, Any] = {}
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -4229,11 +4357,20 @@ async def test_protocol_fast_reference_request_allows_empty_media() -> None:
         transport=httpx.MockTransport(handler),
     )
 
+    async def fake_upload(item: StagedMedia) -> UploadedMedia:
+        return UploadedMedia(
+            kind=item.kind,
+            vid="vid-fast-video",
+            poster_url="https://cdn.example/poster.jpg",
+        )
+
+    client.upload_media = fake_upload  # type: ignore[method-assign]
+
     task_id = await client.create_reference_video(
-        prompt="No references",
+        prompt="Single video reference",
         model="seedance-2.0-fast",
         duration=5,
-        media=[],
+        media=[StagedMedia(kind="video", path=str(video))],
     )
     draft_id = client.take_created_draft_id(task_id)
     assert client.take_created_draft_id(task_id) is None
@@ -4247,17 +4384,155 @@ async def test_protocol_fast_reference_request_allows_empty_media() -> None:
     assert result.status == "running"
     assert captured["model"] == "2000012"
     assert captured["images"] == []
-    assert captured["mentions"] == []
+    assert captured["mentions"] == [{"type": 2, "id": "vid-fast-video"}]
     settings = json.loads(captured["settings"])
     assert settings["aiModel"] == "2000012"
-    assert settings["images"] == []
+    assert settings["images"] == [
+        {
+            "previewUrl": "https://cdn.example/poster.jpg",
+            "fileType": "video",
+            "vid": "vid-fast-video",
+        }
+    ]
 
 
 @pytest.mark.asyncio
-async def test_browser_reference_request_allows_empty_media(tmp_path: Path) -> None:
+async def test_protocol_reference_request_rejects_empty_and_audio_only_media(
+    tmp_path: Path,
+) -> None:
+    audio = tmp_path / "tone.wav"
+    audio.write_bytes(wav_bytes())
+
+    def fail_transport(_request: httpx.Request) -> httpx.Response:
+        raise AssertionError("HTTP transport must not be called for invalid R2V media")
+
+    client = ProtocolTikTokClient(
+        Settings(),
+        protocol_session(),
+        account_id="account-a",
+        advertiser_id="123456789012",
+        transport=httpx.MockTransport(fail_transport),
+    )
+
+    with pytest.raises(TikTokUpstreamError) as empty_error:
+        await client.create_reference_video(
+            prompt="No references",
+            model="seedance-2.0-fast",
+            duration=5,
+            media=[],
+        )
+    assert empty_error.value.status_code == 422
+    assert empty_error.value.code == "visual_reference_required"
+    assert empty_error.value.context["empty_media"] is True
+    assert empty_error.value.context["upstream_model_id"] == "2000012"
+    assert empty_error.value.context["execution_path"] == "protocol_r2v"
+
+    with pytest.raises(TikTokUpstreamError) as audio_error:
+        await client.create_reference_video(
+            prompt="Audio only",
+            model="seedance-2.0-mini",
+            duration=5,
+            media=[StagedMedia(kind="audio", path=str(audio))],
+        )
+    await client.close()
+    assert audio_error.value.status_code == 422
+    assert audio_error.value.code == "visual_reference_required"
+    assert audio_error.value.context["requested_media_counts"] == {
+        "image": 0,
+        "video": 0,
+        "audio": 1,
+        "total": 1,
+    }
+
+
+@pytest.mark.asyncio
+async def test_protocol_reference_failure_attaches_sanitized_diagnostics_and_request_id(
+    tmp_path: Path,
+) -> None:
+    image = tmp_path / "secret-image.png"
+    image.write_bytes(png_bytes())
+    audio = tmp_path / "secret-audio.wav"
+    audio.write_bytes(wav_bytes())
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path.endswith("/i2v/gen_r2v_video")
+        return httpx.Response(
+            200,
+            headers={"x-tt-logid": "20261202110000ABCDEF"},
+            json={
+                "code": 10040000,
+                "message": "invalid durable pipeline request",
+            },
+        )
+
+    client = ProtocolTikTokClient(
+        Settings(),
+        protocol_session(),
+        account_id="account-a",
+        advertiser_id="123456789012",
+        transport=httpx.MockTransport(handler),
+    )
+
+    async def fake_upload(item: StagedMedia) -> UploadedMedia:
+        if item.kind == "image":
+            return UploadedMedia(
+                kind="image",
+                image_url="https://cdn.example/private-image-token.png",
+            )
+        return UploadedMedia(
+            kind="audio",
+            vid="vid-private-audio",
+            poster_url="https://cdn.example/private-audio-poster.jpg",
+        )
+
+    client.upload_media = fake_upload  # type: ignore[method-assign]
+
+    with pytest.raises(TikTokUpstreamError) as error:
+        await client.create_reference_video(
+            prompt="Top secret prompt body",
+            model="seedance-2.0-fast",
+            duration=5,
+            media=[
+                StagedMedia(kind="image", path=str(image)),
+                StagedMedia(kind="audio", path=str(audio)),
+            ],
+        )
+    await client.close()
+
+    assert error.value.code == "10040000"
+    context = error.value.context
+    assert context["upstream_model_id"] == "2000012"
+    assert context["execution_path"] == "protocol_r2v"
+    assert context["upstream_request_id"] == "20261202110000ABCDEF"
+    assert context["requested_media_counts"] == {
+        "image": 1,
+        "video": 0,
+        "audio": 1,
+        "total": 2,
+    }
+    assert context["uploaded_media_counts"] == {
+        "image": 1,
+        "video": 0,
+        "audio": 1,
+        "total": 2,
+    }
+    assert context["settings_images_count"] == 2
+    assert context["settings_image_types"] == ["image", "audio"]
+    assert context["mentions_count"] == 2
+    assert context["mention_types"] == [1, 101]
+    assert context["top_level_images_count"] == 1
+    assert context["empty_media"] is False
+    serialized = json.dumps(context)
+    assert "Top secret prompt" not in serialized
+    assert "private-image-token" not in serialized
+    assert "secret-image.png" not in serialized
+
+
+@pytest.mark.asyncio
+async def test_browser_reference_request_rejects_empty_media(tmp_path: Path) -> None:
     class EmptyReferenceClient(BrowserTikTokClient):
         async def start(self, *args: object, **kwargs: object) -> dict[str, object]:
-            return {"running": True}
+            raise AssertionError("Browser must not start for invalid empty R2V media")
 
         async def status(self) -> dict[str, object]:
             return {"logged_in": True}
@@ -4267,18 +4542,18 @@ async def test_browser_reference_request_allows_empty_media(tmp_path: Path) -> N
         account_id="empty-reference",
     )
 
-    task_id = await client.create_reference_video(
-        prompt="No references",
-        model="seedance-2.0-mini",
-        duration=5,
-        media=[],
-    )
+    with pytest.raises(TikTokUpstreamError) as error:
+        await client.create_reference_video(
+            prompt="No references",
+            model="seedance-2.0-mini",
+            duration=5,
+            media=[],
+        )
 
-    queued = await client._queue.get()
-    assert task_id.startswith("browser_")
-    assert queued.mode == "reference"
-    assert queued.media == ()
-    client._queue.task_done()
+    assert error.value.status_code == 422
+    assert error.value.code == "visual_reference_required"
+    assert error.value.context["execution_path"] == "browser_reference"
+    assert error.value.context["empty_media"] is True
 
 
 @pytest.mark.asyncio
@@ -7287,6 +7562,14 @@ def test_video_api_records_upstream_model_permission_error_as_failed_task(
     assert failure_event["details"] == {
         "error_code": "10001100",
         "error_message": "没有模型使用权限",
+        "mode": "text",
+        "model": "seedance-2.0",
+        "duration": 5,
+        "requested_media_counts": {"image": 0, "video": 0, "audio": 0, "total": 0},
+        "staged_media_counts": {"image": 0, "video": 0, "audio": 0, "total": 0},
+        "media_sources": {"path": 0, "url": 0},
+        "empty_media": True,
+        "execution_path": "submission_text",
         "account_id": "account-a",
         "advertiser_id": "advertiser-a",
         "request_method": "POST",

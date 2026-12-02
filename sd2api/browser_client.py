@@ -34,6 +34,8 @@ from .tiktok import (
     _created_task_ids,
     _first,
     is_tiktok_authentication_error,
+    summarize_media_kinds,
+    validate_reference_media_kinds,
 )
 from .uploads import StagedMedia
 
@@ -329,18 +331,25 @@ class BrowserTikTokClient:
             "image": I2V_MODELS,
             "reference": R2V_MODELS,
         }[mode]
+        requested_counts = summarize_media_kinds(item.kind for item in media)
+        diagnostic_context = {
+            "upstream_model_id": models.get(model.lower()),
+            "execution_path": f"browser_{mode}",
+            "requested_media_counts": requested_counts,
+            "empty_media": requested_counts["total"] == 0,
+        }
         if model.lower() not in models:
             raise TikTokUpstreamError(
                 f"Unsupported model {model!r} for {mode}-to-video",
                 status_code=400,
                 code="invalid_model",
-            )
+            ).with_context(**diagnostic_context)
         if not 4 <= duration <= 15:
             raise TikTokUpstreamError(
                 "Browser mode supports durations from 4 through 15 seconds",
                 status_code=400,
                 code="invalid_duration",
-            )
+            ).with_context(**diagnostic_context)
         resolved_media: list[StagedMedia] = []
         for item in media:
             path = Path(item.path).resolve()
@@ -349,7 +358,7 @@ class BrowserTikTokClient:
                     f"The staged {item.kind} reference no longer exists",
                     status_code=422,
                     code=f"{item.kind}_missing",
-                )
+                ).with_context(**diagnostic_context)
             resolved_media.append(StagedMedia(kind=item.kind, path=str(path)))
         if mode == "image" and (
             len(resolved_media) != 1 or resolved_media[0].kind != "image"
@@ -358,23 +367,15 @@ class BrowserTikTokClient:
                 "Image-to-video requires exactly one image",
                 status_code=422,
                 code="invalid_image_references",
-            )
+            ).with_context(**diagnostic_context)
         if mode == "reference":
-            images = sum(item.kind == "image" for item in resolved_media)
-            videos = sum(item.kind == "video" for item in resolved_media)
-            audios = sum(item.kind == "audio" for item in resolved_media)
-            if resolved_media and not (images or videos):
-                raise TikTokUpstreamError(
-                    "Reference-to-video requires at least one image or video",
-                    status_code=422,
-                    code="visual_reference_required",
+            try:
+                validate_reference_media_kinds(
+                    (item.kind for item in resolved_media), model=model
                 )
-            if images > 9 or videos > 3 or audios > 3:
-                raise TikTokUpstreamError(
-                    "Reference limits are 9 images, 3 videos, and 3 audio clips",
-                    status_code=422,
-                    code="too_many_references",
-                )
+            except TikTokUpstreamError as exc:
+                exc.with_context(**diagnostic_context)
+                raise
         await self.start()
         status = await self.status()
         if not status["logged_in"]:
@@ -382,7 +383,7 @@ class BrowserTikTokClient:
                 "The persistent Chromium session is not logged in to TikTok Ads yet",
                 status_code=401,
                 code="browser_login_required",
-            )
+            ).with_context(**diagnostic_context)
         task_id = "browser_" + uuid.uuid4().hex
         await self.submit(
             task_id=task_id,

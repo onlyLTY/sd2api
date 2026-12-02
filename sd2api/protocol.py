@@ -40,8 +40,10 @@ from .tiktok import (
     _first,
     is_tiktok_authentication_error,
     is_tiktok_transient_error,
+    summarize_media_kinds,
     tiktok_capacity_rejection_details,
     tiktok_authentication_error,
+    validate_reference_media_kinds,
 )
 from .uploads import StagedMedia
 
@@ -480,6 +482,30 @@ class ProtocolTikTokClient:
             if inspect.isawaitable(result):
                 await result
 
+    @staticmethod
+    def _response_request_id(
+        response: Any, payload: dict[str, Any] | None = None
+    ) -> str | None:
+        headers = getattr(response, "headers", None)
+        if headers is not None:
+            for name in (
+                "x-tt-logid",
+                "tt-logid",
+                "x-request-id",
+                "x-trace-id",
+                "logid",
+            ):
+                value = headers.get(name)
+                if isinstance(value, str) and value.strip():
+                    return value.strip()
+        if isinstance(payload, dict):
+            candidate = _deep_find(
+                payload, {"logid", "log_id", "logId", "request_id", "requestId"}
+            )
+            if candidate is not None and str(candidate).strip():
+                return str(candidate).strip()
+        return None
+
     async def _request(
         self,
         method: str,
@@ -508,11 +534,14 @@ class ProtocolTikTokClient:
                 status_code=503,
                 code="tiktok_transport_error",
             ).with_context(**request_context) from exc
-        response_context = {
+        response_context: dict[str, Any] = {
             **request_context,
             "upstream_status": response.status_code,
             "response_excerpt": " ".join(response.text.split())[:1000] or None,
         }
+        header_request_id = self._response_request_id(response)
+        if header_request_id:
+            response_context["upstream_request_id"] = header_request_id
         if response.status_code == 401:
             raise TikTokUpstreamError(
                 "TikTok session expired; the account must log in again",
@@ -547,7 +576,14 @@ class ProtocolTikTokClient:
                 str(message or "TikTok denied access to this model or operation"),
                 status_code=403,
                 code=str(code or "tiktok_permission_denied"),
-            ).with_context(**response_context)
+            ).with_context(
+                **{
+                    **response_context,
+                    "upstream_request_id": self._response_request_id(
+                        response, forbidden if isinstance(forbidden, dict) else None
+                    ),
+                }
+            )
             if is_tiktok_authentication_error(error):
                 raise tiktok_authentication_error().with_context(
                     **error.context
@@ -586,7 +622,14 @@ class ProtocolTikTokClient:
                 ),
                 status_code=response.status_code,
                 code=str(rejected_code or f"tiktok_http_{response.status_code}"),
-            ).with_context(**response_context)
+            ).with_context(
+                **{
+                    **response_context,
+                    "upstream_request_id": self._response_request_id(
+                        response, rejected if isinstance(rejected, dict) else None
+                    ),
+                }
+            )
             if is_tiktok_authentication_error(error):
                 raise tiktok_authentication_error().with_context(
                     **error.context
@@ -624,7 +667,12 @@ class ProtocolTikTokClient:
                     403 if str(effective) in MODEL_PERMISSION_CODES else 502
                 ),
                 code=str(effective),
-            ).with_context(**response_context)
+            ).with_context(
+                **{
+                    **response_context,
+                    "upstream_request_id": self._response_request_id(response, payload),
+                }
+            )
             if is_tiktok_authentication_error(error):
                 raise tiktok_authentication_error().with_context(
                     **error.context
@@ -797,54 +845,91 @@ class ProtocolTikTokClient:
             )
 
     async def create_text_video(self, *, prompt: str, model: str, duration: int) -> str:
-        self._require_generation_identity()
         internal = self._model(model, T2V_MODELS)
-        settings = {
-            "aiModel": internal,
-            "duration": duration,
-            "prompt": prompt,
-            "useEnhancePrompt": False,
-            "useReferencePrompt": False,
+        diagnostic_context: dict[str, Any] = {
+            "upstream_model_id": internal,
+            "execution_path": "protocol_t2v",
+            "requested_media_counts": summarize_media_kinds(()),
+            "uploaded_media_counts": summarize_media_kinds(()),
+            "empty_media": True,
         }
-        return await self._create_task(
-            T2V_CREATE_PATH,
-            {
-                "prompt": prompt,
-                "gokuModel": internal,
-                "model": internal,
+        try:
+            self._require_generation_identity()
+            settings = {
+                "aiModel": internal,
                 "duration": duration,
-                "settings": json.dumps(settings, ensure_ascii=False, separators=(",", ":")),
-            },
-        )
+                "prompt": prompt,
+                "useEnhancePrompt": False,
+                "useReferencePrompt": False,
+            }
+            return await self._create_task(
+                T2V_CREATE_PATH,
+                {
+                    "prompt": prompt,
+                    "gokuModel": internal,
+                    "model": internal,
+                    "duration": duration,
+                    "settings": json.dumps(settings, ensure_ascii=False, separators=(",", ":")),
+                },
+            )
+        except TikTokUpstreamError as exc:
+            exc.with_context(**diagnostic_context)
+            raise
 
     async def create_image_video(
         self, *, prompt: str, model: str, duration: int, image_path: str
     ) -> str:
-        self._require_generation_identity()
         internal = self._model(model, I2V_MODELS)
-        uploaded = await self.upload_media(StagedMedia(kind="image", path=image_path))
-        image_url = uploaded.image_url or ""
-        settings = {
-            "rawImage": image_url,
-            "image": image_url,
-            "images": [{"previewUrl": image_url, "fileType": "image"}],
-            "aiModel": internal,
-            "imageIndex": 0,
-            "animationType": "prompt",
-            "duration": duration,
-            "prompt": prompt,
+        uploaded_kinds: list[str] = []
+        diagnostic_context: dict[str, Any] = {
+            "upstream_model_id": internal,
+            "execution_path": "protocol_i2v",
+            "requested_media_counts": summarize_media_kinds(("image",)),
+            "uploaded_media_counts": summarize_media_kinds(()),
+            "settings_images_count": 0,
+            "settings_image_types": [],
+            "top_level_images_count": 0,
+            "empty_media": False,
         }
-        return await self._create_task(
-            I2V_CREATE_PATH,
-            {
+        try:
+            self._require_generation_identity()
+            uploaded = await self.upload_media(StagedMedia(kind="image", path=image_path))
+            uploaded_kinds.append(uploaded.kind)
+            image_url = uploaded.image_url or ""
+            settings_images = [{"previewUrl": image_url, "fileType": "image"}]
+            diagnostic_context.update(
+                uploaded_media_counts=summarize_media_kinds(uploaded_kinds),
+                settings_images_count=len(settings_images),
+                settings_image_types=["image"],
+                top_level_images_count=1 if image_url else 0,
+            )
+            settings = {
+                "rawImage": image_url,
                 "image": image_url,
-                "images": [image_url],
-                "prompt": prompt,
+                "images": settings_images,
+                "aiModel": internal,
+                "imageIndex": 0,
+                "animationType": "prompt",
                 "duration": duration,
-                "model": internal,
-                "settings": json.dumps(settings, ensure_ascii=False, separators=(",", ":")),
-            },
-        )
+                "prompt": prompt,
+            }
+            return await self._create_task(
+                I2V_CREATE_PATH,
+                {
+                    "image": image_url,
+                    "images": [image_url],
+                    "prompt": prompt,
+                    "duration": duration,
+                    "model": internal,
+                    "settings": json.dumps(settings, ensure_ascii=False, separators=(",", ":")),
+                },
+            )
+        except TikTokUpstreamError as exc:
+            diagnostic_context["uploaded_media_counts"] = summarize_media_kinds(
+                uploaded_kinds
+            )
+            exc.with_context(**diagnostic_context)
+            raise
 
     async def create_reference_video(
         self,
@@ -854,50 +939,89 @@ class ProtocolTikTokClient:
         duration: int,
         media: list[StagedMedia],
     ) -> str:
-        self._require_generation_identity()
         internal = self._model(model, R2V_MODELS)
-        uploaded = await asyncio.gather(*(self.upload_media(item) for item in media))
-        images = [item.image_url or "" for item in uploaded if item.kind == "image"]
-        mentions: list[dict[str, Any]] = []
-        settings_media: list[dict[str, Any]] = []
-        for item in uploaded:
-            if item.kind == "image":
-                identifier = item.image_url or ""
-                reference_type = REFERENCE_IMAGE
-                settings_media.append(
-                    {"previewUrl": identifier, "fileType": "image"}
-                )
-            else:
-                identifier = item.vid or ""
-                reference_type = (
-                    REFERENCE_VIDEO if item.kind == "video" else REFERENCE_AUDIO
-                )
-                settings_media.append(
-                    {
-                        "previewUrl": item.poster_url or "",
-                        "fileType": item.kind,
-                        "vid": identifier,
-                    }
-                )
-            mentions.append({"type": reference_type, "id": identifier})
-        settings = {
-            "images": settings_media,
-            "prompt": prompt,
-            "aiModel": internal,
-            "duration": duration,
+        requested_counts = summarize_media_kinds(item.kind for item in media)
+        uploaded_kinds: list[str] = []
+        diagnostic_context: dict[str, Any] = {
+            "upstream_model_id": internal,
+            "execution_path": "protocol_r2v",
+            "requested_media_counts": requested_counts,
+            "uploaded_media_counts": summarize_media_kinds(()),
+            "settings_images_count": 0,
+            "settings_image_types": [],
+            "mentions_count": 0,
+            "mention_types": [],
+            "top_level_images_count": 0,
+            "empty_media": requested_counts["total"] == 0,
         }
-        return await self._create_task(
-            R2V_CREATE_PATH,
-            {
-                "image": "",
-                "images": images,
+        try:
+            validate_reference_media_kinds((item.kind for item in media), model=model)
+            self._require_generation_identity()
+
+            async def upload_one(item: StagedMedia) -> UploadedMedia:
+                result = await self.upload_media(item)
+                uploaded_kinds.append(result.kind)
+                return result
+
+            uploaded = await asyncio.gather(*(upload_one(item) for item in media))
+            images = [item.image_url or "" for item in uploaded if item.kind == "image"]
+            mentions: list[dict[str, Any]] = []
+            settings_media: list[dict[str, Any]] = []
+            for item in uploaded:
+                if item.kind == "image":
+                    identifier = item.image_url or ""
+                    reference_type = REFERENCE_IMAGE
+                    settings_media.append(
+                        {"previewUrl": identifier, "fileType": "image"}
+                    )
+                else:
+                    identifier = item.vid or ""
+                    reference_type = (
+                        REFERENCE_VIDEO if item.kind == "video" else REFERENCE_AUDIO
+                    )
+                    settings_media.append(
+                        {
+                            "previewUrl": item.poster_url or "",
+                            "fileType": item.kind,
+                            "vid": identifier,
+                        }
+                    )
+                mentions.append({"type": reference_type, "id": identifier})
+            diagnostic_context.update(
+                uploaded_media_counts=summarize_media_kinds(uploaded_kinds),
+                settings_images_count=len(settings_media),
+                settings_image_types=[
+                    str(item.get("fileType") or "") for item in settings_media
+                ],
+                mentions_count=len(mentions),
+                mention_types=[item["type"] for item in mentions],
+                top_level_images_count=len(images),
+                empty_media=len(settings_media) == 0 and len(mentions) == 0,
+            )
+            settings = {
+                "images": settings_media,
                 "prompt": prompt,
+                "aiModel": internal,
                 "duration": duration,
-                "model": internal,
-                "settings": json.dumps(settings, ensure_ascii=False, separators=(",", ":")),
-                "mentions": mentions,
-            },
-        )
+            }
+            return await self._create_task(
+                R2V_CREATE_PATH,
+                {
+                    "image": "",
+                    "images": images,
+                    "prompt": prompt,
+                    "duration": duration,
+                    "model": internal,
+                    "settings": json.dumps(settings, ensure_ascii=False, separators=(",", ":")),
+                    "mentions": mentions,
+                },
+            )
+        except TikTokUpstreamError as exc:
+            diagnostic_context["uploaded_media_counts"] = summarize_media_kinds(
+                uploaded_kinds
+            )
+            exc.with_context(**diagnostic_context)
+            raise
 
     @staticmethod
     def _model(model: str, models: dict[str, str]) -> str:

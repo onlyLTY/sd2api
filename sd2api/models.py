@@ -41,7 +41,7 @@ class SeedanceCreateRequest(BaseModel):
 
     model: str = Field(
         default="seedance-2.0",
-        description="Seedance model alias. Seedance 2.0 Mini and Fast are always submitted through the reference-to-video endpoint, including without media.",
+        description="Seedance model alias. Seedance 2.0 Mini and Fast are reference-to-video only and require at least one image or video reference; use seedance-2.0 or sora-2 for text-to-video.",
         json_schema_extra={
             "examples": [
                 "seedance-2.0",
@@ -191,7 +191,7 @@ class OpenAICreateVideoRequest(BaseModel):
     prompt: str = Field(min_length=1, max_length=32000)
     model: str = Field(
         default="sora-2",
-        description="TikTok Dreamina Seedance model alias. Mini and Fast are always submitted through the reference-to-video endpoint, including without media; sora-2 maps to Seedance 2.0 and is not OpenAI Sora.",
+        description="TikTok Dreamina Seedance model alias. Mini and Fast are reference-to-video only and require at least one image or video reference; sora-2 maps to Seedance 2.0 (supports text-to-video) and is not OpenAI Sora.",
         json_schema_extra={
             "examples": [
                 "sora-2",

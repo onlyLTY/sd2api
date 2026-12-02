@@ -11,7 +11,10 @@ from .tiktok import (
     TikTokUpstreamError,
     UPSTREAM_UNAVAILABLE_CODE,
     UPSTREAM_UNAVAILABLE_MESSAGE,
+    is_reference_only_model,
     is_tiktok_resource_unavailable,
+    summarize_media_kinds,
+    validate_reference_media_kinds,
 )
 from .uploads import StagedMedia, UploadManager
 
@@ -97,9 +100,24 @@ class VideoSubmissionDispatcher:
         if record is None:
             return
         payload = record.submission_payload or {}
+        raw_media = payload.get("media")
+        payload_media = [item for item in raw_media if isinstance(item, dict)] if isinstance(raw_media, list) else []
+        mode = str(payload.get("mode") or "text")
+        requested_media_counts = summarize_media_kinds(
+            item.get("kind", "") for item in payload_media
+        )
+        media_sources = {
+            "path": sum(1 for item in payload_media if item.get("source") == "path"),
+            "url": sum(1 for item in payload_media if item.get("source") == "url"),
+        }
         media: list[StagedMedia] = []
         try:
-            for item in payload.get("media", []):
+            if mode == "reference" or is_reference_only_model(record.model):
+                validate_reference_media_kinds(
+                    (item.get("kind", "") for item in payload_media),
+                    model=record.model,
+                )
+            for item in payload_media:
                 kind = item["kind"]
                 if item["source"] == "url":
                     self.uploads.ensure_staging_capacity(kind=kind)
@@ -111,8 +129,11 @@ class VideoSubmissionDispatcher:
                         )
                     )
 
-            mode = payload.get("mode", "text")
             if mode == "reference":
+                validate_reference_media_kinds(
+                    (item.kind for item in media),
+                    model=record.model,
+                )
                 upstream_task_id = await self.client.create_reference_video(
                     prompt=record.prompt,
                     model=record.model,
@@ -164,6 +185,8 @@ class VideoSubmissionDispatcher:
                     "mode": mode,
                     "model": submitted.model,
                     "duration": submitted.seconds,
+                    "requested_media_counts": requested_media_counts,
+                    "empty_media": requested_media_counts["total"] == 0,
                 },
             )
         except asyncio.CancelledError:
@@ -184,6 +207,26 @@ class VideoSubmissionDispatcher:
             message = (
                 UPSTREAM_UNAVAILABLE_MESSAGE if resource_unavailable else raw_message
             )
+            staged_media_counts = summarize_media_kinds(item.kind for item in media)
+            context = (
+                dict(exc.context)
+                if isinstance(exc, TikTokUpstreamError)
+                else {}
+            )
+            submission_diagnostics = {
+                "mode": mode,
+                "model": record.model,
+                "duration": record.seconds,
+                "requested_media_counts": requested_media_counts,
+                "staged_media_counts": staged_media_counts,
+                "media_sources": media_sources,
+                "empty_media": requested_media_counts["total"] == 0,
+                "execution_path": (
+                    "submission_validation"
+                    if raw_code in {"visual_reference_required", "too_many_references"}
+                    else f"submission_{mode}"
+                ),
+            }
             try:
                 failed = self.store.fail_submission(
                     record.id,
@@ -193,11 +236,6 @@ class VideoSubmissionDispatcher:
             except KeyError:
                 return
             self._cleanup_payload(record.submission_payload)
-            context = (
-                dict(exc.context)
-                if isinstance(exc, TikTokUpstreamError)
-                else {}
-            )
             self.audit(
                 "error",
                 "video",
@@ -212,6 +250,7 @@ class VideoSubmissionDispatcher:
                         if code != raw_code
                         else {}
                     ),
+                    **submission_diagnostics,
                     **context,
                 },
             )

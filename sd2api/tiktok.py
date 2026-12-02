@@ -45,6 +45,51 @@ R2V_MODELS: dict[str, str] = {
 REFERENCE_ONLY_MODELS = frozenset(R2V_MODELS).difference(T2V_MODELS)
 DRAFT_DETAIL_PATH = "/creative_bff_i18n/api/cue/history/task/detail"
 
+
+def is_reference_only_model(model: str) -> bool:
+    return model.strip().lower() in REFERENCE_ONLY_MODELS
+
+
+def summarize_media_kinds(kinds: Iterable[str]) -> dict[str, int]:
+    counts: dict[str, int] = {"image": 0, "video": 0, "audio": 0, "total": 0}
+    for raw_kind in kinds:
+        kind = str(raw_kind or "").strip().lower()
+        counts["total"] += 1
+        if kind in ("image", "video", "audio"):
+            counts[kind] += 1
+        elif kind:
+            counts[kind] = counts.get(kind, 0) + 1
+    return counts
+
+
+def validate_reference_media_kinds(
+    kinds: Iterable[str], *, model: str | None = None
+) -> dict[str, int]:
+    counts = summarize_media_kinds(kinds)
+    images = counts["image"]
+    videos = counts["video"]
+    audios = counts["audio"]
+    if not (images or videos):
+        if model and is_reference_only_model(model):
+            message = (
+                f"Model {model!r} is reference-to-video only and requires at least "
+                "one image or video; use seedance-2.0 or sora-2 for text-to-video"
+            )
+        else:
+            message = "Reference-to-video requires at least one image or video"
+        raise TikTokUpstreamError(
+            message,
+            status_code=422,
+            code="visual_reference_required",
+        )
+    if images > 9 or videos > 3 or audios > 3:
+        raise TikTokUpstreamError(
+            "Reference limits are 9 images, 3 videos, and 3 audio clips",
+            status_code=422,
+            code="too_many_references",
+        )
+    return counts
+
 MODEL_PERMISSION_CODES = {"10001100"}
 AUTHENTICATION_ERROR_CODES = {
     "browser_login_required",
