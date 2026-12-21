@@ -21,6 +21,7 @@ from .tiktok import (
     is_tiktok_authentication_error,
     is_tiktok_resource_unavailable,
     is_tiktok_rpm_rate_limit,
+    is_tiktok_subaccount_invalid,
     is_tiktok_transient_error,
     tiktok_authentication_error,
 )
@@ -120,11 +121,14 @@ class BrowserPoolClient:
         self._protocol_clients[key] = client
         return client
 
-    async def _close_protocol_clients(self, account_id: str | None = None) -> None:
+    async def _close_protocol_clients(
+        self, account_id: str | None = None, *, advertiser_id: str | None = None
+    ) -> None:
         selected = [
             (key, client)
             for key, client in self._protocol_clients.items()
-            if account_id is None or key[0] == account_id
+            if (account_id is None or key[0] == account_id)
+            and (advertiser_id is None or key[1] == advertiser_id)
         ]
         for key, _ in selected:
             self._protocol_clients.pop(key, None)
@@ -936,6 +940,29 @@ class BrowserPoolClient:
             marker in text for marker in full_markers
         )
 
+    async def _disable_invalid_subaccount(
+        self, account_id: str, advertiser_id: str, exc: TikTokUpstreamError
+    ) -> None:
+        try:
+            self.store.set_subaccount_enabled(account_id, advertiser_id, False)
+            self.store.update_subaccount(account_id, advertiser_id, last_error=str(exc))
+        except KeyError:
+            # A full refresh may already have removed this task's subaccount.
+            pass
+        else:
+            self.store.add_event(
+                level="warning",
+                category="account",
+                message="Subaccount is no longer valid in TikTok and has been disabled",
+                account_id=account_id,
+                details={
+                    "advertiser_id": advertiser_id,
+                    "upstream_code": exc.context.get("upstream_code", exc.code),
+                    "upstream_message": str(exc),
+                },
+            )
+        await self._close_protocol_clients(account_id, advertiser_id=advertiser_id)
+
     async def _mark_account_session_expired(
         self,
         account_id: str,
@@ -1742,7 +1769,15 @@ class BrowserPoolClient:
                     except TikTokUpstreamError as exc:
                         if is_tiktok_authentication_error(exc):
                             raise
-                        if is_tiktok_account_blocked(exc):
+                        if is_tiktok_subaccount_invalid(exc):
+                            checked.update(
+                                credits=None,
+                                seedance_access=False,
+                                last_error=str(exc),
+                                invalid=True,
+                                last_checked_at=int(time.time()),
+                            )
+                        elif is_tiktok_account_blocked(exc):
                             checked.update(
                                 credits=None,
                                 seedance_access=None,
@@ -1779,15 +1814,35 @@ class BrowserPoolClient:
                 status_code=502,
                 code="subaccount_scan_failed",
             ) from exc
+        if not discovered:
+            return await self.account_status(account_id)
         previously_blocked = {
             str(item["advertiser_id"])
             for item in self.store.list_subaccounts(account_id)
             if item.get("account_blocked")
         }
         self.store.upsert_subaccounts(account_id, discovered)
+        removed = self.store.prune_missing_subaccounts(
+            account_id, (item["advertiser_id"] for item in discovered)
+        )
+        clients_to_close = {item["advertiser_id"] for item in removed}
+        if removed:
+            self.store.add_event(
+                level="warning",
+                category="account",
+                message="Removed subaccounts missing from the TikTok account list",
+                account_id=account_id,
+                details={"removed_subaccounts": removed},
+            )
         for item in discovered:
             advertiser_id = str(item["advertiser_id"])
-            if item.get("credit_frozen") or item.get("account_blocked"):
+            if item.get("invalid"):
+                clients_to_close.add(advertiser_id)
+            if (
+                item.get("invalid")
+                or item.get("credit_frozen")
+                or item.get("account_blocked")
+            ):
                 self.store.set_subaccount_enabled(account_id, advertiser_id, False)
             if item.get("account_blocked") and advertiser_id not in previously_blocked:
                 self.store.add_event(
@@ -1806,6 +1861,8 @@ class BrowserPoolClient:
                     },
                 )
         self.store.update_account(account_id, last_error=None)
+        for advertiser_id in clients_to_close:
+            await self._close_protocol_clients(account_id, advertiser_id=advertiser_id)
         return await self.account_status(account_id)
 
     def _record_account_refresh_failure(
@@ -2151,6 +2208,7 @@ class BrowserPoolClient:
                 quota_failures = 0
                 frozen_credit_failures = 0
                 blocked_account_failures = 0
+                invalid_subaccount_failures = 0
                 transient_limit_failures = 0
                 submission_retries = 0
                 preserve_media = False
@@ -2240,6 +2298,12 @@ class BrowserPoolClient:
                                 **exc.context,
                             },
                         )
+                        if is_tiktok_subaccount_invalid(exc):
+                            invalid_subaccount_failures += 1
+                            await self._disable_invalid_subaccount(
+                                account_id, advertiser_id, exc
+                            )
+                            continue
                         submission_retry_limit = (
                             3
                             if (
@@ -2397,6 +2461,7 @@ class BrowserPoolClient:
                     and quota_failures == 0
                     and frozen_credit_failures == 0
                     and blocked_account_failures == 0
+                    and invalid_subaccount_failures == 0
                     and transient_limit_failures == 0
                 ):
                     raise last_authentication_error
@@ -2413,16 +2478,25 @@ class BrowserPoolClient:
                         status_code=429,
                         code="subaccount_rate_limited",
                     )
-                if (frozen_credit_failures or blocked_account_failures) and quota_failures == 0:
-                    unavailable_message = (
-                        "No usable subaccounts remain after frozen credit accounts were disabled"
-                        if frozen_credit_failures and not blocked_account_failures
-                        else "No usable subaccounts remain after blocked subaccounts were disabled"
-                        if blocked_account_failures and not frozen_credit_failures
-                        else "No usable subaccounts remain after blocked or frozen subaccounts were disabled"
+                if (
+                    frozen_credit_failures
+                    or blocked_account_failures
+                    or invalid_subaccount_failures
+                ) and quota_failures == 0:
+                    reasons = []
+                    if invalid_subaccount_failures:
+                        reasons.append("invalid")
+                    if blocked_account_failures:
+                        reasons.append("blocked")
+                    if frozen_credit_failures:
+                        reasons.append("frozen")
+                    disabled = (
+                        "frozen credit accounts"
+                        if reasons == ["frozen"]
+                        else f"{' or '.join(reasons)} subaccounts"
                     )
                     raise TikTokUpstreamError(
-                        unavailable_message,
+                        f"No usable subaccounts remain after {disabled} were disabled",
                         status_code=503,
                         code="account_pool_unavailable",
                     )
@@ -2494,6 +2568,12 @@ class BrowserPoolClient:
                     code="protocol_session_unavailable",
                 )
         except TikTokUpstreamError as exc:
+            if is_tiktok_subaccount_invalid(exc):
+                if advertiser_id:
+                    await self._disable_invalid_subaccount(
+                        account_id, advertiser_id, exc
+                    )
+                raise
             if not is_tiktok_authentication_error(exc):
                 raise
             await self._mark_account_session_expired(account_id, exc)

@@ -91,6 +91,8 @@ def validate_reference_media_kinds(
     return counts
 
 MODEL_PERMISSION_CODES = {"10001100"}
+SUBACCOUNT_INVALID_CODE = "tiktok_subaccount_invalid"
+SUBACCOUNT_INVALID_MARKER = "invalid account"
 AUTHENTICATION_ERROR_CODES = {
     "browser_login_required",
     "tiktok_authentication_error",
@@ -194,8 +196,17 @@ def is_tiktok_resource_unavailable(
     )
 
 
+def is_tiktok_subaccount_invalid(exc: BaseException) -> bool:
+    return (
+        getattr(exc, "code", None) == SUBACCOUNT_INVALID_CODE
+        or SUBACCOUNT_INVALID_MARKER in str(exc).lower()
+    )
+
+
 def is_tiktok_authentication_error(exc: BaseException) -> bool:
     """Recognize HTTP auth failures and TikTok's HTTP-200 login errors."""
+    if is_tiktok_subaccount_invalid(exc):
+        return False
     code = str(getattr(exc, "code", "") or "").strip().lower()
     message = str(exc).strip().lower()
     if int(getattr(exc, "status_code", 0) or 0) == 401:
@@ -249,6 +260,16 @@ def is_tiktok_transient_error(exc: BaseException) -> bool:
             "thrift_egress",
             "error_code=1204",
         )
+    )
+
+
+def tiktok_subaccount_invalid_error(
+    message: str | None = None,
+) -> TikTokUpstreamError:
+    return TikTokUpstreamError(
+        message or "TikTok rejected the subaccount as invalid",
+        status_code=403,
+        code=SUBACCOUNT_INVALID_CODE,
     )
 
 

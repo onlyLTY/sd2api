@@ -5,7 +5,7 @@ import json
 import sqlite3
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -1348,7 +1348,10 @@ class TaskStore:
                         seedance_access = COALESCE(
                             excluded.seedance_access, subaccounts.seedance_access
                         ),
-                        credits = COALESCE(excluded.credits, subaccounts.credits),
+                        credits = CASE
+                            WHEN :invalid = 1 THEN NULL
+                            ELSE COALESCE(excluded.credits, subaccounts.credits)
+                        END,
                         credit_frozen = excluded.credit_frozen,
                         credit_frozen_reason = excluded.credit_frozen_reason,
                         account_blocked = CASE
@@ -1383,6 +1386,7 @@ class TaskStore:
                             else int(bool(seedance_access))
                         ),
                         "credits": item.get("credits"),
+                        "invalid": int(bool(item.get("invalid"))),
                         "credit_frozen": int(bool(item.get("credit_frozen"))),
                         "credit_frozen_reason": item.get("credit_frozen_reason"),
                         "account_blocked": int(bool(item.get("account_blocked"))),
@@ -1394,6 +1398,37 @@ class TaskStore:
                     },
                 )
         return self.list_subaccounts(account_id)
+
+    def prune_missing_subaccounts(
+        self, account_id: str, present_advertiser_ids: Iterable[str]
+    ) -> list[dict[str, Any]]:
+        """Remove missing subaccounts and their model limits after a full scan."""
+        present = {str(value) for value in present_advertiser_ids if value}
+        if not present:
+            return []
+        with self._lock, self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            removed = [
+                dict(row)
+                for row in connection.execute(
+                    "SELECT advertiser_id, name FROM subaccounts WHERE account_id = ?",
+                    (account_id,),
+                )
+                if row["advertiser_id"] not in present
+            ]
+            if not removed:
+                return []
+            keys = [(account_id, item["advertiser_id"]) for item in removed]
+            connection.executemany(
+                "DELETE FROM subaccount_model_limits "
+                "WHERE account_id = ? AND advertiser_id = ?",
+                keys,
+            )
+            connection.executemany(
+                "DELETE FROM subaccounts WHERE account_id = ? AND advertiser_id = ?",
+                keys,
+            )
+        return removed
 
     def set_subaccount_enabled(
         self, account_id: str, advertiser_id: str, enabled: bool
