@@ -6,6 +6,7 @@ import time
 import base64
 import json
 import sqlite3
+from collections.abc import AsyncIterator
 from io import BytesIO
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
@@ -43,15 +44,19 @@ from sd2api.store import TaskStore
 from sd2api.submissions import VideoSubmissionDispatcher
 from sd2api.temp_mail import TempMailClient
 from sd2api.tiktok import (
+    SUBACCOUNT_INVALID_CODE,
     TikTokClient,
     TikTokUpstreamError,
     UPSTREAM_CAPACITY_CODE,
     UPSTREAM_CAPACITY_MESSAGE,
     UPSTREAM_UNAVAILABLE_CODE,
     UPSTREAM_UNAVAILABLE_MESSAGE,
+    is_tiktok_authentication_error,
     is_tiktok_resource_unavailable,
     is_tiktok_rpm_rate_limit,
+    is_tiktok_subaccount_invalid,
     tiktok_capacity_rejection_details,
+    tiktok_subaccount_invalid_error,
 )
 from sd2api.uploads import StagedMedia, UploadManager
 
@@ -767,6 +772,7 @@ def test_store_tracks_subaccounts_and_preserves_user_selection(tmp_path: Path) -
         ],
     )
     refreshed = store.list_subaccounts("login-a")
+    assert len(refreshed) == 2
     partner = next(
         item for item in refreshed if item["advertiser_id"] == "7668593711596617729"
     )
@@ -779,6 +785,32 @@ def test_store_tracks_subaccounts_and_preserves_user_selection(tmp_path: Path) -
     assert store.clear_subaccount_model_limit(
         "login-a", "7668593711596617729", "seedance-2.0"
     ) is False
+
+
+def test_prune_missing_subaccounts_is_atomic_and_ignores_empty_lists(
+    tmp_path: Path,
+) -> None:
+    store = TaskStore(str(tmp_path / "prune.db"))
+    store.create_account(account_id="parent", name="Parent")
+    store.upsert_subaccounts("parent", [{"advertiser_id": "old"}])
+    limit = store.update_subaccount_model_limit(
+        "parent", "old", "seedance-2.0", quota_blocked_until=1234
+    )
+    assert store.prune_missing_subaccounts("parent", []) == []
+    assert store.list_subaccounts("parent")[0]["advertiser_id"] == "old"
+    assert store.list_subaccount_model_limits("parent") == [limit]
+
+    with store._connection() as connection:
+        connection.execute(
+            """
+            CREATE TRIGGER reject_delete BEFORE DELETE ON subaccounts
+            BEGIN SELECT RAISE(ABORT, 'cancel prune'); END
+            """
+        )
+    with pytest.raises(sqlite3.IntegrityError, match="cancel prune"):
+        store.prune_missing_subaccounts("parent", ["new"])
+    assert store.list_subaccounts("parent")[0]["advertiser_id"] == "old"
+    assert store.list_subaccount_model_limits("parent") == [limit]
 
 
 def test_store_clears_legacy_account_wide_quota_on_upgrade(tmp_path: Path) -> None:
@@ -2605,6 +2637,95 @@ async def test_protocol_http_error_preserves_upstream_code_and_message() -> None
         "uploaded_media_counts": {"image": 0, "video": 0, "audio": 0, "total": 0},
         "empty_media": True,
     }
+
+
+def test_invalid_subaccount_takes_precedence_over_http_authentication() -> None:
+    for exc in (
+        tiktok_subaccount_invalid_error(),
+        TikTokUpstreamError("INVALID ACCOUNT", status_code=401, code="10001106"),
+    ):
+        assert is_tiktok_subaccount_invalid(exc)
+        assert not is_tiktok_authentication_error(exc)
+    for message in ("InvalidLogin", "Invalid Login", "Login Required"):
+        assert not is_tiktok_subaccount_invalid(RuntimeError(message))
+
+
+@pytest.mark.parametrize(
+    ("status", "payload"),
+    [
+        (401, {"code": 10001106, "message": "Invalid Account"}),
+        (
+            401,
+            {"BaseResp": {"StatusCode": "10001106", "StatusMessage": "Invalid Account"}},
+        ),
+        (403, {"status_code": 10001106, "msg": "Invalid Account"}),
+        (400, {"statusCode": 10001106, "status_message": "Invalid Account"}),
+        (200, {"code": 10001106, "message": "Invalid Account"}),
+    ],
+)
+@pytest.mark.asyncio
+async def test_protocol_invalid_account_is_scoped_to_subaccount(
+    status: int, payload: dict[str, Any]
+) -> None:
+    response = httpx.Response(status, json={**payload, "request_id": "request-1"})
+    client = ProtocolTikTokClient(
+        Settings(),
+        protocol_session(),
+        account_id="parent",
+        advertiser_id="removed",
+        transport=httpx.MockTransport(lambda request: response),
+    )
+    path = "/creative_bff_i18n/api/cue/upload/token"
+    with pytest.raises(TikTokUpstreamError) as error:
+        await client._request("POST", path)
+    await client.close()
+    assert error.value.status_code == 403
+    assert error.value.code == "tiktok_subaccount_invalid"
+    assert str(error.value) == "Invalid Account"
+    assert not is_tiktok_authentication_error(error.value)
+    assert error.value.context == {
+        "request_method": "POST",
+        "request_path": path,
+        "upstream_status": status,
+        "response_excerpt": response.text,
+        "upstream_code": "10001106",
+        "upstream_request_id": "request-1",
+    }
+
+
+@pytest.mark.parametrize(
+    ("advertiser_id", "body"),
+    [
+        ("sub-a", '{"code":10001106,"message":"Login Required"}'),
+        (None, '{"code":10001106,"message":"Invalid Account"}'),
+        ("sub-a", '{"code":10001106}'),
+        ("sub-a", '{"message":"InvalidLogin"}'),
+        ("sub-a", ""),
+        ("sub-a", "<html>Login Required</html>"),
+        ("sub-a", '["Invalid Account"]'),
+    ],
+)
+@pytest.mark.asyncio
+async def test_protocol_other_401_responses_still_expire_session(
+    advertiser_id: str | None, body: str
+) -> None:
+    response = httpx.Response(401, text=body, headers={"x-tt-logid": "log-1"})
+    client = ProtocolTikTokClient(
+        Settings(),
+        protocol_session(),
+        account_id="parent",
+        advertiser_id=advertiser_id,
+        transport=httpx.MockTransport(lambda request: response),
+    )
+    with pytest.raises(TikTokUpstreamError) as error:
+        await client.validate()
+    await client.close()
+    assert error.value.status_code == 401
+    assert error.value.code == "tiktok_authentication_error"
+    assert str(error.value) == "TikTok session expired; the account must log in again"
+    assert is_tiktok_authentication_error(error.value)
+    assert error.value.context["upstream_request_id"] == "log-1"
+    assert error.value.context["upstream_status"] == 401
 
 
 @pytest.mark.asyncio
@@ -6489,6 +6610,139 @@ async def test_pool_retries_transient_submission_timeout(
     }
 
 
+@pytest.fixture
+async def subaccount_pool(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> AsyncIterator[BrowserPoolClient]:
+    store = TaskStore(str(tmp_path / "subaccounts.db"))
+    store.create_account(
+        account_id="parent",
+        name="Parent",
+        username="parent@example.com",
+        password_ciphertext="stored-password",
+    )
+    store.update_account(
+        "parent",
+        session_ciphertext="stored-session",
+        session_updated_at=int(time.time()),
+        login_state="logged_in",
+    )
+    store.upsert_subaccounts(
+        "parent",
+        [
+            {
+                "advertiser_id": key,
+                "name": name,
+                "seedance_access": True,
+                "credits": 100,
+            }
+            for key, name in (("sub-a", "Sub A"), ("sub-b", "Sub B"))
+        ],
+    )
+    pool = BrowserPoolClient(Settings(sd2api_auto_login=True), store)
+    pool._started_accounts.add("parent")
+    monkeypatch.setattr(
+        pool, "_schedule_login", lambda _: pytest.fail("unexpected login")
+    )
+
+    def invalid_account(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            401, json={"code": 10001106, "message": "Invalid Account"}
+        )
+
+    for advertiser_id in (None, "sub-a", "sub-b"):
+        if advertiser_id:
+            store.set_subaccount_enabled("parent", advertiser_id, True)
+        pool._protocol_clients[("parent", advertiser_id)] = ProtocolTikTokClient(
+            pool.settings,
+            protocol_session(),
+            account_id="parent",
+            advertiser_id=advertiser_id,
+            transport=httpx.MockTransport(invalid_account),
+        )
+    yield pool
+    await pool._close_protocol_clients()
+
+
+@pytest.mark.asyncio
+async def test_pool_invalid_subaccount_fails_over_within_parent(
+    subaccount_pool: BrowserPoolClient,
+) -> None:
+    pool = subaccount_pool
+    first = await pool._protocol_client("parent", "sub-a")._get_client()
+    second = pool._protocol_client("parent", "sub-b")
+    second.transport = httpx.MockTransport(
+        lambda request: httpx.Response(200, json={"data": {"task_id": "healthy-task"}})
+    )
+
+    task_id = await pool.create_text_video(
+        prompt="test", model="seedance-2.0", duration=5
+    )
+
+    assert task_id == "healthy-task"
+    assert pool.account_for_task(task_id) == "parent"
+    assert pool.advertiser_for_task(task_id) == "sub-b"
+    assert first.is_closed
+    assert ("parent", "sub-a") not in pool._protocol_clients
+    assert pool._protocol_clients[("parent", "sub-b")] is second
+    assert ("parent", None) in pool._protocol_clients
+    assert pool.store.account_session("parent") == "stored-session"
+    assert pool.store.get_account("parent")["login_state"] == "logged_in"
+    invalid, healthy = pool.store.list_subaccounts("parent")
+    assert invalid["enabled"] is False
+    assert invalid["last_error"] == "Invalid Account"
+    assert healthy["enabled"] is True
+    assert healthy["last_error"] is None
+    (event,) = pool.store.list_events(category="account", level="warning")
+    assert event.message == (
+        "Subaccount is no longer valid in TikTok and has been disabled"
+    )
+    assert event.details["advertiser_id"] == "sub-a"
+
+
+@pytest.mark.asyncio
+async def test_pool_all_invalid_subaccounts_return_unavailable(
+    subaccount_pool: BrowserPoolClient,
+) -> None:
+    pool = subaccount_pool
+    with pytest.raises(TikTokUpstreamError) as error:
+        await pool.create_text_video(prompt="test", model="seedance-2.0", duration=5)
+    assert error.value.status_code == 503
+    assert error.value.code == "account_pool_unavailable"
+    assert "invalid subaccounts" in str(error.value)
+    assert pool.store.account_session("parent") == "stored-session"
+    assert pool.store.get_account("parent")["login_state"] == "logged_in"
+    assert set(pool._protocol_clients) == {("parent", None)}
+    assert all(not item["enabled"] for item in pool.store.list_subaccounts("parent"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("code", "message", "expected_code"),
+    [
+        (10040104, "User Generation Day Limit", "subaccount_daily_quota_exhausted"),
+        (10001113, "User Generation 5min Limit", "subaccount_rate_limited"),
+    ],
+)
+async def test_pool_invalid_subaccount_does_not_mask_remaining_limit(
+    subaccount_pool: BrowserPoolClient, code: int, message: str, expected_code: str
+) -> None:
+    pool = subaccount_pool
+    pool._protocol_client("parent", "sub-b").transport = httpx.MockTransport(
+        lambda request: httpx.Response(429, json={"code": code, "message": message})
+    )
+    with pytest.raises(TikTokUpstreamError) as error:
+        await pool.create_text_video(prompt="test", model="seedance-2.0", duration=5)
+
+    assert error.value.status_code == 429
+    assert error.value.code == expected_code
+    assert pool.store.account_session("parent") == "stored-session"
+    invalid, limited = pool.store.list_subaccounts("parent")
+    assert invalid["enabled"] is False
+    assert invalid["last_error"] == "Invalid Account"
+    assert limited["enabled"] is True
+
+
 @pytest.mark.asyncio
 async def test_pool_fails_over_to_another_login_when_session_expires(
     tmp_path: Path,
@@ -6710,6 +6964,103 @@ async def test_pool_returns_429_when_every_selected_subaccount_is_quota_blocked(
         )
     assert error.value.status_code == 429
     assert error.value.code == "subaccount_daily_quota_exhausted"
+
+
+@pytest.mark.asyncio
+async def test_refresh_subaccounts_prunes_missing_subaccounts_and_limits(
+    subaccount_pool: BrowserPoolClient,
+) -> None:
+    pool = subaccount_pool
+    store = pool.store
+    store.create_account(account_id="other", name="Other")
+    store.upsert_subaccounts("other", [{"advertiser_id": "sub-a"}])
+    for owner, key in (("parent", "sub-a"), ("parent", "sub-b"), ("other", "sub-a")):
+        store.update_subaccount_model_limit(
+            owner, key, "seedance-2.0", quota_blocked_until=123
+        )
+    store.update_subaccount_model_limit(
+        "parent", "sub-a", "seedance-2.5", rate_limited_until=456
+    )
+    root = pool._protocol_client("parent")
+    root.transport = httpx.MockTransport(
+        lambda request: httpx.Response(
+            200, json={"accounts": [{"aioClientID": "sub-b", "profileName": "Sub B"}]}
+        )
+    )
+    removed = await pool._protocol_client("parent", "sub-a")._get_client()
+    retained = await pool._protocol_client("parent", "sub-b")._get_client()
+    other = ProtocolTikTokClient(
+        pool.settings, protocol_session(), account_id="other", advertiser_id="sub-a"
+    )
+    pool._protocol_clients[("other", "sub-a")] = other
+
+    result = await pool.refresh_subaccounts("parent", check_access=False)
+
+    (remaining,) = result["subaccounts"]
+    assert remaining["advertiser_id"] == "sub-b"
+    assert remaining["enabled"] is True
+    assert remaining["seedance_access"] is True
+    assert remaining["credits"] == 100
+    assert store.list_subaccount_model_limits("parent", "sub-a") == []
+    assert len(store.list_subaccount_model_limits("parent", "sub-b")) == 1
+    assert len(store.list_subaccounts("other")) == 1
+    assert len(store.list_subaccount_model_limits("other", "sub-a")) == 1
+    assert removed.is_closed and not retained.is_closed
+    assert ("parent", "sub-a") not in pool._protocol_clients
+    assert pool._protocol_clients[("parent", None)] is root
+    assert pool._protocol_clients[("other", "sub-a")] is other
+    (event,) = store.list_events(category="account", level="warning")
+    assert event.account_id == "parent"
+    assert event.details == {
+        "removed_subaccounts": [{"advertiser_id": "sub-a", "name": "Sub A"}]
+    }
+
+
+@pytest.mark.asyncio
+async def test_refresh_subaccounts_no_valid_ids_preserves_existing_rows(
+    subaccount_pool: BrowserPoolClient,
+) -> None:
+    pool = subaccount_pool
+    before = pool.store.list_subaccounts("parent")
+    pool._protocol_client("parent").transport = httpx.MockTransport(
+        lambda request: httpx.Response(200, json={"accounts": [{}]})
+    )
+    await pool.refresh_subaccounts("parent")
+    assert pool.store.list_subaccounts("parent") == before
+    assert not pool.store.list_events(category="account", level="warning")
+
+
+@pytest.mark.asyncio
+async def test_refresh_subaccounts_disables_invalid_capability_context(
+    subaccount_pool: BrowserPoolClient,
+) -> None:
+    pool = subaccount_pool
+    pool._protocol_client("parent").transport = httpx.MockTransport(
+        lambda request: httpx.Response(
+            200, json={"accounts": [{"aioClientID": "sub-a"}, {"aioClientID": "sub-b"}]}
+        )
+    )
+    pool._protocol_client("parent", "sub-b").transport = httpx.MockTransport(
+        lambda request: httpx.Response(
+            200,
+            json={
+                "account": {"aioClientID": "sub-b"},
+                "credits": 80,
+                "userSegmentTier": "T1",
+            },
+        )
+    )
+    result = await pool.refresh_subaccounts("parent")
+    invalid, healthy = result["subaccounts"]
+    assert invalid["enabled"] is False
+    assert invalid["seedance_access"] is False
+    assert invalid["credits"] is None
+    assert invalid["last_error"] == "Invalid Account"
+    assert healthy["enabled"] is True
+    assert healthy["seedance_access"] is True
+    assert healthy["credits"] == 80
+    assert pool.store.account_session("parent") == "stored-session"
+    assert ("parent", "sub-a") not in pool._protocol_clients
 
 
 @pytest.mark.asyncio
@@ -7022,6 +7373,69 @@ async def test_refresh_keeps_protocol_task_status_while_session_is_unavailable(
     assert refreshed.status == "running"
     assert refreshed.progress == 50
     assert task_store.get("video-local") == record
+
+
+@pytest.mark.parametrize(
+    "endpoint", ["generate-task/check", "history/task/detail", "history/tasks"]
+)
+@pytest.mark.asyncio
+async def test_pool_check_task_invalid_subaccount_preserves_parent(
+    subaccount_pool: BrowserPoolClient, endpoint: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sd2api.main as main
+
+    pool = subaccount_pool
+    store = pool.store
+    store.create(
+        task_id="video-local",
+        api="openai",
+        model="seedance-2.0",
+        prompt="test",
+        seconds=5,
+        account_id="parent",
+        advertiser_id="sub-a",
+    )
+    record = store.update(
+        "video-local",
+        status="running",
+        upstream_task_id="upstream-task",
+        draft_id="draft" if endpoint == "history/task/detail" else None,
+        submission_status="submitted",
+    )
+    client = pool._protocol_client("parent", "sub-a")
+    if endpoint == "history/tasks":
+        store.prune_missing_subaccounts("parent", ["sub-b"])
+
+        def history(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("generate-task/check"):
+                return httpx.Response(200, json={"data": {}})
+            return httpx.Response(
+                401, json={"code": 10001106, "message": "Invalid Account"}
+            )
+
+        client.transport = httpx.MockTransport(history)
+    raw = await client._get_client()
+    monkeypatch.setattr(main, "client", pool)
+    monkeypatch.setattr(main, "store", store)
+    with pytest.raises(TikTokUpstreamError) as error:
+        if endpoint == "generate-task/check":
+            await pool.check_task("upstream-task")
+        else:
+            await main.refresh(record)
+    assert error.value.code == SUBACCOUNT_INVALID_CODE
+    assert error.value.status_code == 403
+    assert error.value.context["request_path"].endswith(endpoint)
+    assert raw.is_closed
+    assert set(pool._protocol_clients) == {("parent", None), ("parent", "sub-b")}
+    assert store.account_session("parent") == "stored-session"
+    assert store.get_account("parent")["login_state"] == "logged_in"
+    by_id = {item["advertiser_id"]: item for item in store.list_subaccounts("parent")}
+    assert by_id["sub-b"]["enabled"] is True
+    if endpoint == "history/tasks":
+        assert "sub-a" not in by_id
+    else:
+        assert by_id["sub-a"]["enabled"] is False
+        assert by_id["sub-a"]["last_error"] == "Invalid Account"
 
 
 @pytest.mark.asyncio

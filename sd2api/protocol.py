@@ -29,6 +29,7 @@ from .tiktok import (
     I2V_MODELS,
     MODEL_PERMISSION_CODES,
     R2V_MODELS,
+    SUBACCOUNT_INVALID_MARKER,
     T2V_MODELS,
     TikTokUpstreamError,
     UPSTREAM_CAPACITY_CODE,
@@ -39,10 +40,12 @@ from .tiktok import (
     _draft_task_ids,
     _first,
     is_tiktok_authentication_error,
+    is_tiktok_subaccount_invalid,
     is_tiktok_transient_error,
     summarize_media_kinds,
-    tiktok_capacity_rejection_details,
     tiktok_authentication_error,
+    tiktok_capacity_rejection_details,
+    tiktok_subaccount_invalid_error,
     validate_reference_media_kinds,
 )
 from .uploads import StagedMedia
@@ -538,147 +541,66 @@ class ProtocolTikTokClient:
             **request_context,
             "upstream_status": response.status_code,
             "response_excerpt": " ".join(response.text.split())[:1000] or None,
+            "upstream_request_id": self._response_request_id(response),
         }
-        header_request_id = self._response_request_id(response)
-        if header_request_id:
-            response_context["upstream_request_id"] = header_request_id
-        if response.status_code == 401:
-            raise TikTokUpstreamError(
-                "TikTok session expired; the account must log in again",
-                status_code=401,
-                code="tiktok_authentication_error",
-            ).with_context(**response_context)
-        if response.status_code == 403:
-            try:
-                forbidden = response.json()
-            except ValueError:
-                forbidden = {}
-            forbidden_base = forbidden.get("BaseResp") if isinstance(forbidden, dict) else None
-            code = (
-                forbidden_base.get("StatusCode")
-                if isinstance(forbidden_base, dict)
-                else None
-            ) or (
-                _first(forbidden, ("code", "status_code", "statusCode"))
-                if isinstance(forbidden, dict)
-                else None
-            )
-            message = (
-                _first(forbidden, ("message", "msg", "status_message"))
-                if isinstance(forbidden, dict)
-                else None
-            ) or (
-                forbidden_base.get("StatusMessage")
-                if isinstance(forbidden_base, dict)
-                else None
-            )
-            error = TikTokUpstreamError(
-                str(message or "TikTok denied access to this model or operation"),
-                status_code=403,
-                code=str(code or "tiktok_permission_denied"),
-            ).with_context(
-                **{
-                    **response_context,
-                    "upstream_request_id": self._response_request_id(
-                        response, forbidden if isinstance(forbidden, dict) else None
-                    ),
-                }
-            )
-            if is_tiktok_authentication_error(error):
-                raise tiktok_authentication_error().with_context(
-                    **error.context
-                ) from error
-            raise error
-        if response.status_code >= 400:
-            try:
-                rejected = response.json()
-            except ValueError:
-                rejected = {}
-            rejected_base = (
-                rejected.get("BaseResp") if isinstance(rejected, dict) else None
-            )
-            rejected_code = (
-                rejected_base.get("StatusCode")
-                if isinstance(rejected_base, dict)
-                else None
-            ) or (
-                _first(rejected, ("code", "status_code", "statusCode"))
-                if isinstance(rejected, dict)
-                else None
-            )
-            rejected_message = (
-                _first(rejected, ("message", "msg", "status_message"))
-                if isinstance(rejected, dict)
-                else None
-            ) or (
-                rejected_base.get("StatusMessage")
-                if isinstance(rejected_base, dict)
-                else None
-            )
-            error = TikTokUpstreamError(
-                str(
-                    rejected_message
-                    or f"TikTok returned HTTP {response.status_code} for {path}"
-                ),
-                status_code=response.status_code,
-                code=str(rejected_code or f"tiktok_http_{response.status_code}"),
-            ).with_context(
-                **{
-                    **response_context,
-                    "upstream_request_id": self._response_request_id(
-                        response, rejected if isinstance(rejected, dict) else None
-                    ),
-                }
-            )
-            if is_tiktok_authentication_error(error):
-                raise tiktok_authentication_error().with_context(
-                    **error.context
-                ) from error
-            raise error
+        status = response.status_code
         try:
             payload = response.json()
         except ValueError as exc:
-            raise TikTokUpstreamError(
-                "TikTok returned a non-JSON response"
-            ).with_context(**response_context) from exc
+            if status < 400:
+                raise TikTokUpstreamError(
+                    "TikTok returned a non-JSON response"
+                ).with_context(**response_context) from exc
+            payload = {}
         if not isinstance(payload, dict):
-            raise TikTokUpstreamError(
-                "TikTok returned an unexpected response shape"
-            ).with_context(**response_context)
-        base_response = payload.get("BaseResp")
-        base_code = (
-            base_response.get("StatusCode") if isinstance(base_response, dict) else None
-        )
+            if status < 400:
+                raise TikTokUpstreamError(
+                    "TikTok returned an unexpected response shape"
+                ).with_context(**response_context)
+            payload = {}
+
+        base = payload.get("BaseResp")
+        if not isinstance(base, dict):
+            base = {}
+        base_code = base.get("StatusCode")
         code = _first(payload, ("code", "status_code", "statusCode"))
-        effective = base_code if base_code not in (None, 0, "0") else code
-        if effective not in (None, 0, "0", 200, "200"):
-            message = (
-                _first(payload, ("message", "msg", "status_message"))
-                or (
-                    base_response.get("StatusMessage")
-                    if isinstance(base_response, dict)
-                    else None
-                )
-                or "TikTok rejected the request"
+        if code is None or base_code not in (None, 0, "0"):
+            code = base_code
+        if status < 400 and code in (None, 0, "0", 200, "200"):
+            return payload
+
+        message = _first(payload, ("message", "msg", "status_message")) or base.get(
+            "StatusMessage"
+        )
+        if not response_context["upstream_request_id"]:
+            response_context["upstream_request_id"] = self._response_request_id(
+                response, payload
             )
-            error = TikTokUpstreamError(
-                str(message),
-                status_code=(
-                    403 if str(effective) in MODEL_PERMISSION_CODES else 502
-                ),
-                code=str(effective),
-            ).with_context(
-                **{
-                    **response_context,
-                    "upstream_request_id": self._response_request_id(response, payload),
-                }
+        # TikTok uses 10001106 for both "Invalid Account" and "Login Required".
+        if self.advertiser_id and SUBACCOUNT_INVALID_MARKER in str(message).lower():
+            raise tiktok_subaccount_invalid_error(str(message)).with_context(
+                **response_context,
+                upstream_code=str(code) if code is not None else None,
             )
-            if is_tiktok_authentication_error(error):
-                raise tiktok_authentication_error().with_context(
-                    **error.context
-                ) from error
-            raise error
-        return payload
+        if status == 401:
+            raise tiktok_authentication_error().with_context(**response_context)
+        if status == 403:
+            message = message or "TikTok denied access to this model or operation"
+            code = code or "tiktok_permission_denied"
+        elif status >= 400:
+            message = message or f"TikTok returned HTTP {status} for {path}"
+            code = code or f"tiktok_http_{status}"
+        else:
+            message = message or "TikTok rejected the request"
+            status = 403 if str(code) in MODEL_PERMISSION_CODES else 502
+        error = TikTokUpstreamError(
+            str(message), status_code=status, code=str(code)
+        ).with_context(**response_context)
+        if is_tiktok_authentication_error(error):
+            raise tiktok_authentication_error().with_context(
+                **response_context
+            ) from error
+        raise error
 
     async def validate(self) -> dict[str, Any]:
         # ClientGetAccountInfo requires an authorized s_aio_client_id cookie,
@@ -1079,7 +1001,10 @@ class ProtocolTikTokClient:
                         json_body={"pageOffset": offset, "pageLimit": HISTORY_PAGE_SIZE},
                     )
                 except TikTokUpstreamError as exc:
-                    if is_tiktok_authentication_error(exc):
+                    if (
+                        is_tiktok_authentication_error(exc)
+                        or is_tiktok_subaccount_invalid(exc)
+                    ):
                         raise
                     break
                 data = _unwrap_data(payload)
@@ -1117,7 +1042,11 @@ class ProtocolTikTokClient:
                 "GET", DRAFT_DETAIL_PATH, params={"draftId": draft_id}
             )
         except TikTokUpstreamError as exc:
-            if is_tiktok_authentication_error(exc) or is_tiktok_transient_error(exc):
+            if (
+                is_tiktok_authentication_error(exc)
+                or is_tiktok_subaccount_invalid(exc)
+                or is_tiktok_transient_error(exc)
+            ):
                 raise
             return None
         draft = _unwrap_data(payload)
@@ -1229,8 +1158,9 @@ class ProtocolTikTokClient:
     async def _video_info(self, vid: str) -> dict[str, Any]:
         try:
             await self._request("POST", BIND_VIDEOS_PATH, json_body={"vids": [vid]})
-        except TikTokUpstreamError:
-            pass
+        except TikTokUpstreamError as exc:
+            if is_tiktok_subaccount_invalid(exc):
+                raise
         return await self._request("GET", VIDEO_INFO_PATH, params={"vid": vid})
 
     @classmethod
