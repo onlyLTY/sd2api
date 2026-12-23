@@ -175,6 +175,19 @@ def tiktok_capacity_rejection_details(
     }
 
 
+def is_tiktok_dispatch_ticket_expired(
+    error_code: str | None, error_message: str | None = None
+) -> bool:
+    """Recognize tasks that timed out waiting for TikTok to dispatch them."""
+    code = str(error_code or "").strip()
+    message = str(error_message or "").lower()
+    return (
+        code == "10040266"
+        or "dispatch_ticket_expired" in message
+        or ("dispatch ticket" in message and "max_wait_exceeded" in message)
+    )
+
+
 def is_tiktok_resource_unavailable(
     error_code: str | None, error_message: str | None = None
 ) -> bool:
