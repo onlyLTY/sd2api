@@ -52,6 +52,7 @@ from sd2api.tiktok import (
     UPSTREAM_UNAVAILABLE_CODE,
     UPSTREAM_UNAVAILABLE_MESSAGE,
     is_tiktok_authentication_error,
+    is_tiktok_dispatch_ticket_expired,
     is_tiktok_resource_unavailable,
     is_tiktok_rpm_rate_limit,
     is_tiktok_subaccount_invalid,
@@ -3802,6 +3803,186 @@ async def test_refresh_retries_terminal_resource_unavailable_then_normalizes_err
 
 
 @pytest.mark.asyncio
+async def test_refresh_retries_terminal_dispatch_ticket_expired_twice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, subaccount_pool: BrowserPoolClient
+) -> None:
+    import sd2api.main as main
+
+    pool = subaccount_pool
+    task_store = pool.store
+    task_store.set_subaccount_enabled("parent", "sub-b", False)
+    subaccounts = task_store.list_subaccounts("parent")
+    uploads = UploadManager(Settings(sd2api_upload_dir=str(tmp_path / "uploads")))
+    source = uploads.root / "reference.png"
+    source.write_bytes(png_bytes())
+    payload = {
+        "mode": "reference",
+        "media": [{"kind": "image", "source": "path", "value": str(source)}],
+    }
+    task_id = "video-dispatch-timeout"
+    task_store.create_submission(
+        task_id=task_id,
+        model="seedance-2.0",
+        prompt="retry dispatch timeout",
+        seconds=5,
+        size="720x1280",
+        api_key_mask=None,
+        idempotency_key_hash=None,
+        payload=payload,
+    )
+    task_store.claim_submission(task_id)
+    task_store.complete_submission(
+        task_id,
+        upstream_task_id="upstream-0",
+        draft_id="draft-0",
+        account_id="parent",
+        advertiser_id="sub-a",
+    )
+    record = task_store.update(task_id, status="running", progress=50)
+    upstream_message = (
+        "DISPATCH_TICKET_EXPIRED: dispatch ticket 13207215 ended: MAX_WAIT_EXCEEDED "
+    )
+    checks: list[str] = []
+    submissions: list[bytes] = []
+    wakes: list[str] = []
+
+    async def check_task(upstream_id: str) -> UpstreamTask:
+        checks.append(upstream_id)
+        return UpstreamTask(
+            id=upstream_id,
+            status="failed",
+            progress=100,
+            error_code="10040266",
+            error_message=upstream_message,
+        )
+
+    async def create_reference_video(*, media: list[StagedMedia], **kwargs: Any) -> str:
+        submissions.append(Path(media[0].path).read_bytes())
+        return f"upstream-{len(submissions)}"
+
+    dispatcher = VideoSubmissionDispatcher(
+        store=task_store, uploads=uploads, client=pool, concurrency=1, audit=main.audit_event
+    )
+    monkeypatch.setattr(pool, "check_task", check_task)
+    monkeypatch.setattr(
+        pool._protocol_client("parent", "sub-a"),
+        "create_reference_video",
+        create_reference_video,
+    )
+    monkeypatch.setattr(dispatcher, "wake", lambda: wakes.append("wake"))
+    monkeypatch.setattr(main, "client", pool)
+    monkeypatch.setattr(main, "store", task_store)
+    monkeypatch.setattr(main, "uploads", uploads)
+    monkeypatch.setattr(main, "submission_dispatcher", dispatcher)
+
+    for retry in (1, 2):
+        queued = await main.refresh(record)
+        assert queued.id == task_id
+        assert queued.status == queued.submission_status == "queued"
+        assert queued.upstream_task_id is None
+        assert queued.draft_id is None
+        assert queued.submission_payload == {
+            **payload,
+            "terminal_dispatch_ticket_expired_retries": retry,
+        }
+        assert source.exists()
+        assert task_store.list_subaccounts("parent") == subaccounts
+        assert task_store.list_subaccount_model_limits("parent", "sub-a") == []
+        assert wakes == ["wake"] * retry
+        requeued, expired = task_store.list_events(level="warning", limit=2)
+        assert expired.message == "TikTok 调度排队超时"
+        assert expired.details == {
+            "advertiser_id": "sub-a",
+            "upstream_task_id": record.upstream_task_id,
+            "retry": retry - 1,
+            "max_retries": 2,
+            "upstream_code": "10040266",
+            "upstream_message": upstream_message,
+        }
+        assert requeued.message == "TikTok 调度排队超时，已重新排队提交"
+        assert requeued.details["retry"] == retry
+
+        await dispatcher._submit(task_id)
+        saved = task_store.get(task_id)
+        assert saved is not None
+        assert saved.submission_status == "submitted"
+        assert saved.upstream_task_id == f"upstream-{retry}"
+        assert saved.advertiser_id == "sub-a"
+        assert submissions == [source.read_bytes()] * retry
+
+        # A concurrent poll for the old upstream ID must leave the new attempt intact.
+        assert await main.refresh(record) == saved
+        assert wakes == ["wake"] * retry
+        assert task_store.queued_submission_ids() == []
+        record = saved
+
+    failed = await main.refresh(record)
+    assert failed.status == "failed"
+    assert failed.error_code == "10040266"
+    assert failed.error_message == upstream_message
+    assert failed.submission_payload is None
+    assert not source.exists()
+    assert task_store.list_subaccounts("parent") == subaccounts
+    assert task_store.list_subaccount_model_limits("parent", "sub-a") == []
+    assert len(wakes) == 2
+    check_count = len(checks)
+    warnings = task_store.count_events(level="warning")
+    assert await main.refresh(failed) == failed
+    assert len(checks) == check_count
+    assert task_store.count_events(level="warning") == warnings
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error_code", [None, "10040104"], ids=["message-only", "quota-code"])
+async def test_refresh_dispatch_ticket_expired_without_submission_payload(
+    monkeypatch: pytest.MonkeyPatch,
+    subaccount_pool: BrowserPoolClient,
+    error_code: str | None,
+) -> None:
+    import sd2api.main as main
+
+    task_store = subaccount_pool.store
+    task_store.create(
+        task_id="video-no-payload",
+        api="openai",
+        model="seedance-2.0",
+        prompt="no payload",
+        seconds=5,
+    )
+    record = task_store.complete_submission(
+        "video-no-payload",
+        upstream_task_id="upstream-original",
+        account_id="parent",
+        advertiser_id="sub-a",
+    )
+    checks: list[str] = []
+
+    async def check_task(task_id: str) -> UpstreamTask:
+        checks.append(task_id)
+        return UpstreamTask(
+            id=task_id,
+            status="failed",
+            error_code=error_code,
+            error_message="DISPATCH_TICKET_EXPIRED",
+        )
+
+    monkeypatch.setattr(subaccount_pool, "check_task", check_task)
+    monkeypatch.setattr(main, "client", subaccount_pool)
+    monkeypatch.setattr(main, "store", task_store)
+    failed = await main.refresh(record)
+    assert failed.status == "failed"
+    assert failed.error_code == error_code
+    assert failed.error_message == "DISPATCH_TICKET_EXPIRED"
+    assert task_store.list_subaccount_model_limits("parent", "sub-a") == []
+    assert task_store.queued_submission_ids() == []
+    assert await main.refresh(failed) == failed
+    assert checks == ["upstream-original"]
+    await main.refresh(failed, force=True)
+    assert checks == ["upstream-original", "upstream-original"]
+    assert task_store.count_events(level="warning") == 1
+
+
+@pytest.mark.asyncio
 async def test_refresh_requeues_lost_browser_task_with_original_local_id(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -6478,6 +6659,20 @@ def test_rpm_limit_detection_requires_rpm_provider_semantics() -> None:
     assert not is_tiktok_rpm_rate_limit(
         "10043101", "User Generation Day Limit: limit_level=STRATEGY"
     )
+
+
+def test_dispatch_ticket_expired_detection() -> None:
+    assert is_tiktok_dispatch_ticket_expired(" 10040266 ")
+    assert is_tiktok_dispatch_ticket_expired(
+        None, "DISPATCH_TICKET_EXPIRED: dispatch ticket 13207215 ended: MAX_WAIT_EXCEEDED "
+    )
+    assert is_tiktok_dispatch_ticket_expired(None, "DISPATCH_TICKET_EXPIRED")
+    assert is_tiktok_dispatch_ticket_expired(
+        None, "Dispatch Ticket 13207215 ended: MAX_WAIT_EXCEEDED"
+    )
+    assert not is_tiktok_dispatch_ticket_expired("10001303", "MAX_WAIT_EXCEEDED")
+    assert not is_tiktok_dispatch_ticket_expired("10040209", "ResourceUnavailable")
+    assert not is_tiktok_dispatch_ticket_expired(None, "dispatch ticket cancelled")
 
 
 def test_resource_unavailable_detection_requires_gateway_failure() -> None:

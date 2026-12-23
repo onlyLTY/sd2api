@@ -47,6 +47,7 @@ from .tiktok import (
     UPSTREAM_UNAVAILABLE_MESSAGE,
     is_reference_only_model,
     is_tiktok_authentication_error,
+    is_tiktok_dispatch_ticket_expired,
     is_tiktok_resource_unavailable,
     is_tiktok_rpm_rate_limit,
     is_tiktok_transient_error,
@@ -62,6 +63,7 @@ TERMINAL_RPM_MAX_RETRIES = 2
 TERMINAL_DAILY_QUOTA_MAX_RETRIES = 2
 TERMINAL_CREDIT_INSUFFICIENT_MAX_RETRIES = 3
 TERMINAL_RESOURCE_UNAVAILABLE_MAX_RETRIES = 3
+TERMINAL_DISPATCH_TICKET_EXPIRED_MAX_RETRIES = 2
 BROWSER_TASK_RECOVERY_MAX_RETRIES = 3
 store = TaskStore(settings.sd2api_database)
 uploads = UploadManager(settings)
@@ -492,7 +494,12 @@ def cleanup_submission_payload(payload: dict[str, Any] | None) -> None:
 async def refresh(record: TaskRecord, *, force: bool = False) -> TaskRecord:
     if record.submission_status == "failed" or record.error_code == TASK_EXPIRED_CODE:
         return record
-    if (
+    if record.status == "failed" and is_tiktok_dispatch_ticket_expired(
+        record.error_code, record.error_message
+    ):
+        if not force:
+            return record
+    elif (
         record.status == "failed"
         and isinstance(client, BrowserPoolClient)
         and (
@@ -614,11 +621,59 @@ async def refresh(record: TaskRecord, *, force: bool = False) -> TaskRecord:
             details={"error_code": exc.code},
         )
         return store.get(record.id) or record
-    if (
-        upstream.status == "failed"
-        and is_tiktok_resource_unavailable(
-            upstream.error_code, upstream.error_message
+    dispatch_expired = upstream.status == "failed" and is_tiktok_dispatch_ticket_expired(
+        upstream.error_code, upstream.error_message
+    )
+    if dispatch_expired and record.status in {"queued", "running"}:
+        payload = dict(record.submission_payload or {})
+        retry_count = int(payload.get("terminal_dispatch_ticket_expired_retries") or 0)
+        details = {
+            "advertiser_id": record.advertiser_id,
+            "upstream_task_id": record.upstream_task_id,
+            "retry": retry_count,
+            "max_retries": TERMINAL_DISPATCH_TICKET_EXPIRED_MAX_RETRIES,
+            "upstream_code": upstream.error_code,
+            "upstream_message": upstream.error_message,
+        }
+        audit_event(
+            "warning",
+            "video",
+            "TikTok 调度排队超时",
+            account_id=record.account_id,
+            task_id=record.id,
+            details=details,
         )
+        if (
+            record.submission_payload is not None
+            and record.upstream_task_id is not None
+            and retry_count < TERMINAL_DISPATCH_TICKET_EXPIRED_MAX_RETRIES
+        ):
+            payload["terminal_dispatch_ticket_expired_retries"] = retry_count + 1
+            retried = store.retry_submitted_task(
+                record.id,
+                expected_upstream_task_id=record.upstream_task_id,
+                payload=payload,
+            )
+            if retried is not None:
+                audit_event(
+                    "warning",
+                    "video",
+                    "TikTok 调度排队超时，已重新排队提交",
+                    account_id=record.account_id,
+                    task_id=record.id,
+                    details={**details, "retry": retry_count + 1},
+                )
+                if submission_dispatcher is not None:
+                    submission_dispatcher.wake()
+                return retried
+            current = store.get(record.id)
+            if current is not None:
+                return current
+
+    # A dispatch timeout must retain its upstream error and never penalize the account.
+    other_terminal_failure = upstream.status == "failed" and not dispatch_expired
+    if other_terminal_failure and is_tiktok_resource_unavailable(
+        upstream.error_code, upstream.error_message
     ):
         payload = dict(record.submission_payload or {})
         retry_count = int(payload.get("terminal_resource_unavailable_retries") or 0)
@@ -672,7 +727,7 @@ async def refresh(record: TaskRecord, *, force: bool = False) -> TaskRecord:
         upstream.error_message = UPSTREAM_UNAVAILABLE_MESSAGE
 
     if (
-        upstream.status == "failed"
+        other_terminal_failure
         and record.status in {"queued", "running"}
         and isinstance(client, BrowserPoolClient)
         and client.is_terminal_credit_insufficient_error(
@@ -716,7 +771,7 @@ async def refresh(record: TaskRecord, *, force: bool = False) -> TaskRecord:
             return current
 
     if (
-        upstream.status == "failed"
+        other_terminal_failure
         and record.status in {"queued", "running"}
         and isinstance(client, BrowserPoolClient)
         and client.is_terminal_daily_quota_error(upstream.error_code, upstream.error_message)
@@ -755,7 +810,7 @@ async def refresh(record: TaskRecord, *, force: bool = False) -> TaskRecord:
             return current
 
     if (
-        upstream.status == "failed"
+        other_terminal_failure
         and record.submission_payload is not None
         and record.upstream_task_id is not None
         and record.account_id is not None
