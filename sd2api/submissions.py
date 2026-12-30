@@ -40,7 +40,7 @@ class VideoSubmissionDispatcher:
 
     async def start(self) -> None:
         for record in self.store.interrupted_submissions():
-            self._cleanup_payload(record.submission_payload)
+            self.uploads.cleanup_submission_payload(record.submission_payload)
             self.store.fail_submission(
                 record.id,
                 error_code="submission_interrupted",
@@ -72,7 +72,7 @@ class VideoSubmissionDispatcher:
             await asyncio.gather(active, return_exceptions=True)
         record = self.store.get(task_id)
         if record is not None:
-            self._cleanup_payload(record.submission_payload)
+            self.uploads.cleanup_submission_payload(record.submission_payload)
 
     async def _run_worker(self) -> None:
         while True:
@@ -235,7 +235,7 @@ class VideoSubmissionDispatcher:
                 )
             except KeyError:
                 return
-            self._cleanup_payload(record.submission_payload)
+            self.uploads.cleanup_submission_payload(record.submission_payload)
             self.audit(
                 "error",
                 "video",
@@ -256,11 +256,3 @@ class VideoSubmissionDispatcher:
             )
         finally:
             self.uploads.cleanup(media)
-
-    def _cleanup_payload(self, payload: dict[str, Any] | None) -> None:
-        media = [
-            StagedMedia(kind=item["kind"], path=item["value"])
-            for item in (payload or {}).get("media", [])
-            if item.get("source") == "path"
-        ]
-        self.uploads.cleanup(media)

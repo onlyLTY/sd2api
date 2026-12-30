@@ -5,7 +5,7 @@ import json
 import sqlite3
 import threading
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -547,12 +547,12 @@ class TaskStore:
                     TASK_EXPIRED_CODE,
                 ),
             )
-        if result.rowcount == 0:
-            return None
-        record = self.get(task_id)
-        if record is None:
-            raise KeyError(task_id)
-        return record
+            if result.rowcount == 0:
+                return None
+            row = connection.execute(
+                "SELECT * FROM tasks WHERE id = ?", (task_id,)
+            ).fetchone()
+        return self._decode(row) if row else None
 
     def fail_submission(
         self, task_id: str, *, error_code: str, error_message: str
@@ -601,6 +601,26 @@ class TaskStore:
         require_active: bool = False,
         **changes: Any,
     ) -> TaskRecord:
+        record = self.try_update(
+            task_id,
+            expected_upstream_task_id=expected_upstream_task_id,
+            require_active=require_active,
+            **changes,
+        ) or self.get(task_id)
+        if record is None:
+            raise KeyError(task_id)
+        return record
+
+    def try_update(
+        self,
+        task_id: str,
+        *,
+        expected_upstream_task_id: str | None = None,
+        expected_status: str | None = None,
+        require_active: bool = False,
+        **changes: Any,
+    ) -> TaskRecord | None:
+        """Return the row written by this update, or None if the predicate failed."""
         allowed = {
             "status",
             "progress",
@@ -642,21 +662,27 @@ class TaskStore:
         encoded["id"] = task_id
         encoded["expired_code"] = TASK_EXPIRED_CODE
         predicate = "id = :id AND error_code IS NOT :expired_code"
-        if expected_upstream_task_id is not None:
-            predicate += " AND upstream_task_id = :expected_upstream_task_id"
+        if expected_status is not None:
+            predicate += " AND status = :expected_status"
+            encoded["expected_status"] = expected_status
+        # A refresh also checks the attempt for legacy tasks with a NULL upstream ID.
+        if expected_upstream_task_id is not None or expected_status is not None:
+            predicate += " AND upstream_task_id IS :expected_upstream_task_id"
             encoded["expected_upstream_task_id"] = expected_upstream_task_id
         if require_active:
             predicate += " AND status IN ('queued', 'running')"
         with self._lock, self._connection() as connection:
             # A task can expire or switch to another submission during a status check.
-            connection.execute(
+            result = connection.execute(
                 f"UPDATE tasks SET {assignments} WHERE {predicate}",
                 encoded,
             )
-        record = self.get(task_id)
-        if record is None:
-            raise KeyError(task_id)
-        return record
+            if result.rowcount == 0:
+                return None
+            row = connection.execute(
+                "SELECT * FROM tasks WHERE id = ?", (task_id,)
+            ).fetchone()
+        return self._decode(row) if row else None
 
     def list(
         self,
@@ -1007,18 +1033,30 @@ class TaskStore:
         *,
         error_code: str,
         error_message: str,
+        cleanup_payload: Callable[[dict[str, Any]], None] | None = None,
     ) -> int:
         now = int(time.time())
+        active = "account_id = ? AND status IN ('queued', 'running')"
         with self._lock, self._connection() as connection:
+            # Keep the cleanup set identical to the rows failed, even across processes.
+            connection.execute("BEGIN IMMEDIATE")
+            rows = connection.execute(
+                f"SELECT submission_payload FROM tasks WHERE {active} "
+                "AND submission_payload IS NOT NULL",
+                (account_id,),
+            ).fetchall()
             cursor = connection.execute(
-                """
+                f"""
                 UPDATE tasks
                 SET status = 'failed', updated_at = ?, completed_at = ?,
-                    error_code = ?, error_message = ?
-                WHERE account_id = ? AND status IN ('queued', 'running')
+                    error_code = ?, error_message = ?, submission_payload = NULL
+                WHERE {active}
                 """,
                 (now, now, error_code, error_message, account_id),
             )
+        if cleanup_payload is not None:
+            for row in rows:
+                cleanup_payload(json.loads(row["submission_payload"]))
         return cursor.rowcount
 
     def task_count_since(

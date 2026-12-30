@@ -6,7 +6,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 from .store import TASK_EXPIRED_CODE, ExpiredTask, TaskRecord, TaskStore
-from .uploads import StagedMedia, UploadManager
+from .uploads import UploadManager
 
 
 class TaskMaintenance:
@@ -54,7 +54,7 @@ class TaskMaintenance:
         )
         for record in expired:
             try:
-                self._cleanup_payload(record.submission_payload)
+                self.uploads.cleanup_submission_payload(record.submission_payload)
             except Exception as exc:
                 self.audit(
                     "warning",
@@ -117,19 +117,3 @@ class TaskMaintenance:
                     details={"error": f"{exc.__class__.__name__}: {exc}"},
                 )
             await asyncio.sleep(self.reconcile_interval)
-
-    def _cleanup_payload(self, payload: dict[str, Any] | None) -> None:
-        media = [
-            item
-            for item in (payload or {}).get("media", [])
-            if isinstance(item, dict)
-            and item.get("source") == "path"
-            and item.get("kind") in {"image", "video", "audio"}
-            and isinstance(item.get("value"), str)
-        ]
-        self.uploads.cleanup(
-            [
-                StagedMedia(kind=item["kind"], path=item["value"])
-                for item in media
-            ]
-        )

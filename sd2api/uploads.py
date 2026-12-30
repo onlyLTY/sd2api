@@ -10,7 +10,7 @@ import socket
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 from urllib.parse import urljoin, urlparse
 
 import httpx
@@ -174,6 +174,18 @@ class UploadManager:
             path = Path(item.path).resolve()
             if path.is_relative_to(self.root):
                 path.unlink(missing_ok=True)
+
+    def cleanup_submission_payload(self, payload: dict[str, Any] | None) -> None:
+        self.cleanup(
+            [
+                StagedMedia(kind=item["kind"], path=item["value"])
+                for item in (payload or {}).get("media", [])
+                if isinstance(item, dict)
+                and item.get("source") == "path"
+                and item.get("kind") in {"image", "video", "audio"}
+                and isinstance(item.get("value"), str)
+            ]
+        )
 
     def clone_staged_media(self, media: StagedMedia) -> StagedMedia:
         """Create an expendable per-attempt copy while retaining the retry source."""
