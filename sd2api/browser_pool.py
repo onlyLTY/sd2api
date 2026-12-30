@@ -25,7 +25,7 @@ from .tiktok import (
     is_tiktok_transient_error,
     tiktok_authentication_error,
 )
-from .uploads import StagedMedia
+from .uploads import StagedMedia, UploadManager
 
 
 class _KeepalivePending(Exception):
@@ -1321,6 +1321,7 @@ class BrowserPoolClient:
                 account_id,
                 error_code="account_stopped",
                 error_message="Account was stopped by an administrator",
+                cleanup_payload=UploadManager(self.settings).cleanup_submission_payload,
             )
         await self._close_protocol_clients(account_id)
         self._started_accounts.discard(account_id)

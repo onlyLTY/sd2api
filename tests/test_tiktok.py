@@ -11,6 +11,7 @@ from io import BytesIO
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from unittest.mock import AsyncMock, Mock
 import wave
 
 import httpx
@@ -40,7 +41,7 @@ from sd2api.protocol import (
     _sign_gateway_request,
 )
 from sd2api.security import CredentialError, CredentialVault
-from sd2api.store import TaskStore
+from sd2api.store import TaskRecord, TaskStore
 from sd2api.submissions import VideoSubmissionDispatcher
 from sd2api.temp_mail import TempMailClient
 from sd2api.tiktok import (
@@ -2467,6 +2468,61 @@ def test_seedance_delete_accepts_upstream_task_id(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("active", [False, True], ids=["no-dispatcher", "submitting"])
+async def test_seedance_delete_cleans_staged_media(
+    staged_task: tuple[TaskRecord, Path], monkeypatch: pytest.MonkeyPatch, active: bool
+) -> None:
+    import sd2api.main as main
+
+    record, source = staged_task
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def submit(**kwargs: Any) -> str:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+        raise AssertionError("submission should be cancelled")
+
+    main.client.create_reference_video = submit
+    dispatcher = VideoSubmissionDispatcher(
+        store=main.store,
+        uploads=main.uploads,
+        client=main.client,
+        concurrency=1,
+        audit=main.audit_event,
+    )
+    monkeypatch.setattr(main, "submission_dispatcher", dispatcher if active else None)
+    if active:
+        main.store.retry_submitted_task(
+            record.id,
+            expected_upstream_task_id=record.upstream_task_id,
+            payload=record.submission_payload,
+        )
+        await dispatcher.start()
+    try:
+        if active:
+            await asyncio.wait_for(started.wait(), 1)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=main.app), base_url="http://test"
+        ) as api:
+            deleted = await api.delete(
+                f"/api/v3/contents/generations/tasks/{record.id}",
+                headers={"Authorization": f"Bearer {main.settings.sd2api_api_key}"},
+            )
+        assert deleted.status_code == 200
+        assert cancelled.is_set() == active
+        assert main.store.get(record.id) is None
+        assert not source.exists()
+        assert not list(main.uploads.root.iterdir())
+    finally:
+        await dispatcher.stop()
+
+
+@pytest.mark.asyncio
 async def test_submission_worker_survives_cancelled_task(tmp_path: Path) -> None:
     started = asyncio.Event()
 
@@ -3591,6 +3647,267 @@ def test_video_status_hides_poll_auth_failure_and_later_completes_same_task(
     assert saved is not None
     assert saved.upstream_task_id == "tiktok-task-123"
     assert saved.video_url == "https://example.com/video.mp4"
+
+
+@pytest.fixture
+def staged_task(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[TaskRecord, Path]:
+    import sd2api.main as main
+
+    store = TaskStore(str(tmp_path / "refresh.db"))
+    uploads = UploadManager(Settings(sd2api_upload_dir=str(tmp_path / "uploads")))
+    source = uploads.root / "reference.png"
+    source.write_bytes(png_bytes())
+    store.create_account(account_id="parent", name="Parent")
+    store.upsert_subaccounts("parent", [{"advertiser_id": "sub-a"}])
+    task = store.create_submission(
+        task_id="video-refresh",
+        model="seedance-2.0",
+        prompt="refresh with a staged reference",
+        seconds=5,
+        size="720x1280",
+        api_key_mask=None,
+        idempotency_key_hash=None,
+        payload={
+            "mode": "reference",
+            "media": [{"kind": "image", "source": "path", "value": str(source)}],
+        },
+    )
+    store.claim_submission(task.id)
+    store.complete_submission(
+        task.id,
+        upstream_task_id="browser_first",
+        account_id="parent",
+        advertiser_id="sub-a",
+    )
+    record = store.update(task.id, status="running", progress=50)
+    client = Mock()
+    client.check_task = AsyncMock(
+        return_value=UpstreamTask(
+            id="browser_first",
+            status="failed",
+            error_code="10040266",
+            error_message="DISPATCH_TICKET_EXPIRED",
+        )
+    )
+    monkeypatch.setattr(main, "store", store)
+    monkeypatch.setattr(main, "uploads", uploads)
+    monkeypatch.setattr(main, "client", client)
+    monkeypatch.setattr(main, "submission_dispatcher", Mock())
+    return record, source
+
+
+def test_admin_refresh_requeues_dispatch_timeout_with_staged_media(
+    staged_task: tuple[TaskRecord, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sd2api.main as main
+
+    record, source = staged_task
+    refresh = AsyncMock(wraps=main.refresh)
+    monkeypatch.setattr(main, "refresh", refresh)
+    key = main.settings.sd2api_admin_key or main.settings.sd2api_api_key
+    response = TestClient(main.app).get(
+        "/admin/tasks?refresh_pending=true", headers={"Authorization": f"Bearer {key}"}
+    )
+
+    assert response.status_code == 200
+    refresh.assert_awaited_once_with(record)
+    assert response.json()["data"][0]["status"] == "queued"
+    saved = main.store.get(record.id)
+    assert saved.status == saved.submission_status == "queued"
+    assert saved.submission_payload == {
+        **record.submission_payload,
+        "terminal_dispatch_ticket_expired_retries": 1,
+    }
+    assert source.exists()
+    main.submission_dispatcher.wake.assert_called_once_with()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("code", "message", "counter"),
+    [
+        ("10040266", "DISPATCH_TICKET_EXPIRED", "terminal_dispatch_ticket_expired_retries"),
+        ("10040209", "ResourceUnavailable", "terminal_resource_unavailable_retries"),
+        ("10043101", "RPM limit exceeded", "terminal_rpm_retries"),
+        ("task_not_found", "lost browser task", "browser_task_recovery_retries"),
+        ("task_not_found", "recovery exhausted", None),
+        ("10001303", "Invalid request", None),
+        (None, None, None),
+    ],
+)
+async def test_refresh_uses_full_payload_for_compact_record(
+    staged_task: tuple[TaskRecord, Path],
+    code: str | None,
+    message: str | None,
+    counter: str | None,
+) -> None:
+    import sd2api.main as main
+
+    record, source = staged_task
+    if code == "task_not_found" and not counter:
+        main.store.update(
+            record.id,
+            submission_payload={
+                **record.submission_payload,
+                "browser_task_recovery_retries": main.BROWSER_TASK_RECOVERY_MAX_RETRIES,
+            },
+        )
+    (compact,) = main.store.list(include_large_fields=False)
+    assert compact.submission_payload is None
+    if code == "10043101":
+        main.store.prune_missing_subaccounts("parent", ["sub-b"])
+        assert main.store.list_subaccounts("parent") == []
+    if code == "task_not_found":
+        main.client.check_task.side_effect = TikTokUpstreamError(
+            message, code=code, status_code=404
+        )
+    else:
+        main.client.check_task.return_value = UpstreamTask(
+            id="browser_first",
+            status="failed" if code else "succeeded",
+            progress=100,
+            error_code=code,
+            error_message=message,
+        )
+
+    result = await main.refresh(compact)
+    assert result == main.store.get(record.id)
+    if counter:
+        assert result.status == result.submission_status == "queued"
+        assert result.submission_payload == {**record.submission_payload, counter: 1}
+        assert source.exists()
+        main.submission_dispatcher.wake.assert_called_once_with()
+    else:
+        assert result.status == ("failed" if code else "succeeded")
+        assert result.error_code == ("browser_task_lost" if code == "task_not_found" else code)
+        assert result.submission_payload is None
+        assert not source.exists()
+        main.submission_dispatcher.wake.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dispatch_expired", [True, False], ids=["retry", "running"])
+async def test_concurrent_refresh_polls_once(
+    staged_task: tuple[TaskRecord, Path], dispatch_expired: bool
+) -> None:
+    import sd2api.main as main
+
+    record, source = staged_task
+
+    async def poll(task_id: str) -> UpstreamTask:
+        await asyncio.sleep(0)  # Let the second caller enter refresh during the poll.
+        if dispatch_expired:
+            return main.client.check_task.return_value
+        return UpstreamTask(id=task_id, status="running", progress=70)
+
+    main.client.check_task.side_effect = poll
+    first, second = await asyncio.gather(main.refresh(record), main.refresh(record))
+    assert first == second == main.store.get(record.id)
+    main.client.check_task.assert_awaited_once_with(record.upstream_task_id)
+    if dispatch_expired:
+        assert first.status == first.submission_status == "queued"
+        assert first.submission_payload["terminal_dispatch_ticket_expired_retries"] == 1
+        main.submission_dispatcher.wake.assert_called_once_with()
+        assert [event.message for event in main.store.list_events()] == [
+            "TikTok 调度排队超时，已重新排队提交",
+            "TikTok 调度排队超时",
+        ]
+    else:
+        assert first.status == "running" and first.progress == 70
+        main.submission_dispatcher.wake.assert_not_called()
+        assert not main.store.list_events()
+    assert source.exists()
+    assert not main._refresh_locks
+
+
+@pytest.mark.asyncio
+async def test_refresh_lock_allows_other_tasks_and_releases_cancelled_waiters(
+    staged_task: tuple[TaskRecord, Path],
+) -> None:
+    import sd2api.main as main
+
+    record, _ = staged_task
+    other = main.store.create(
+        task_id="other", api="seedance", model=record.model, prompt="other", seconds=5
+    )
+    async with main._task_refresh_lock(record.id):
+        waiter = asyncio.create_task(main.refresh(record))
+        await asyncio.sleep(0)
+        assert not waiter.done()
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        main.client.check_task.return_value = UpstreamTask(id=other.id, status="running")
+        assert (await asyncio.wait_for(main.refresh(other), 1)).status == "running"
+        main.client.check_task.assert_awaited_once_with(other.id)
+    assert not main._refresh_locks
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("race", ["browser_task_lost", "other_terminal_write", "rpm"])
+async def test_stale_refresh_skips_cleanup_audit_and_cooldown(
+    staged_task: tuple[TaskRecord, Path], race: str
+) -> None:
+    import sd2api.main as main
+
+    record, source = staged_task
+    if race == "browser_task_lost":
+        record = main.store.update(
+            record.id,
+            submission_payload={
+                **record.submission_payload,
+                "browser_task_recovery_retries": main.BROWSER_TASK_RECOVERY_MAX_RETRIES,
+            },
+        )
+
+    async def poll(task_id: str) -> UpstreamTask:
+        if race == "other_terminal_write":
+            main.store.update(record.id, status="succeeded", submission_payload=None)
+            return UpstreamTask(id=task_id, status="succeeded")
+        main.store.retry_submitted_task(
+            record.id,
+            expected_upstream_task_id=task_id,
+            payload=record.submission_payload,
+        )
+        if race == "browser_task_lost":
+            raise TikTokUpstreamError("lost task", status_code=404, code="task_not_found")
+        return UpstreamTask(id=task_id, status="failed", error_message="RPM limit exceeded")
+
+    main.client.check_task.side_effect = poll
+    assert await main.refresh(record) == main.store.get(record.id)
+    assert source.exists()
+    assert not main.store.count_events(level="success")
+    assert not main.store.count_events(level="error")
+    assert not main.store.list_subaccounts("parent")[0]["rate_limited_until"]
+    main.submission_dispatcher.wake.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("code", "message"), [("10040209", "ResourceUnavailable"), ("10043101", "RPM limit")]
+)
+async def test_failed_refresh_is_cached_and_force_poll_cannot_retry(
+    staged_task: tuple[TaskRecord, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    code: str,
+    message: str,
+) -> None:
+    import sd2api.main as main
+
+    record, _ = staged_task
+    failed = main.store.update(record.id, status="failed", error_code="10001303")
+    assert await main.refresh(record) == failed
+    main.client.check_task.assert_not_awaited()
+    retry = Mock(wraps=main.store.retry_submitted_task)
+    monkeypatch.setattr(main.store, "retry_submitted_task", retry)
+    main.client.check_task.return_value = UpstreamTask(
+        id="browser_first", status="failed", error_code=code, error_message=message
+    )
+    assert (await main.refresh(failed, force=True)).status == "failed"
+    main.client.check_task.assert_awaited_once_with(record.upstream_task_id)
+    retry.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -5745,7 +6062,7 @@ async def test_pool_stop_and_delete_cancel_login_tasks(tmp_path: Path) -> None:
 @pytest.mark.asyncio
 async def test_pool_force_stop_and_delete_fail_active_tasks(tmp_path: Path) -> None:
     store = TaskStore(str(tmp_path / "force-stop.db"))
-    pool = BrowserPoolClient(Settings(), store)
+    pool = BrowserPoolClient(Settings(sd2api_upload_dir=str(tmp_path)), store)
 
     for account_id in ("stop-me", "delete-me"):
         store.create_account(account_id=account_id, name=account_id)
@@ -5762,6 +6079,15 @@ async def test_pool_force_stop_and_delete_fail_active_tasks(tmp_path: Path) -> N
             account_id=account_id,
             advertiser_id="advertiser-1",
         )
+        source = tmp_path / f"{account_id}.png"
+        source.write_bytes(png_bytes())
+        store.update(
+            f"task-{account_id}",
+            status="running",
+            submission_payload={
+                "media": [{"source": "path", "kind": "image", "value": str(source)}]
+            },
+        )
         pool._started_accounts.add(account_id)
 
     await pool.stop_account("stop-me", force=True)
@@ -5769,6 +6095,9 @@ async def test_pool_force_stop_and_delete_fail_active_tasks(tmp_path: Path) -> N
     assert stopped_task is not None
     assert stopped_task.status == "failed"
     assert stopped_task.error_code == "account_stopped"
+    assert stopped_task.submission_payload is None
+    assert not (tmp_path / "stop-me.png").exists()
+    assert (tmp_path / "delete-me.png").exists()
     assert "stop-me" not in pool._started_accounts
 
     await pool.delete_account("delete-me")
@@ -5776,6 +6105,8 @@ async def test_pool_force_stop_and_delete_fail_active_tasks(tmp_path: Path) -> N
     assert deleted_task is not None
     assert deleted_task.status == "failed"
     assert deleted_task.error_code == "account_stopped"
+    assert deleted_task.submission_payload is None
+    assert not (tmp_path / "delete-me.png").exists()
     assert store.get_account("delete-me") is None
 
 

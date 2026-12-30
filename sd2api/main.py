@@ -4,6 +4,7 @@ import asyncio
 import secrets
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 import logging
 import sqlite3
 from datetime import datetime, timedelta, timezone
@@ -482,25 +483,74 @@ def find_task(task_id: str) -> TaskRecord | None:
 
 
 def cleanup_submission_payload(payload: dict[str, Any] | None) -> None:
-    uploads.cleanup(
-        [
-            StagedMedia(kind=item["kind"], path=item["value"])
-            for item in (payload or {}).get("media", [])
-            if item.get("source") == "path"
-        ]
-    )
+    uploads.cleanup_submission_payload(payload)
+
+
+async def _delete_video_task(task_id: str) -> TaskRecord:
+    record = find_task(task_id)
+    if record is None:
+        raise not_found(task_id)
+    if record.submission_payload is not None:
+        if submission_dispatcher is not None:
+            await submission_dispatcher.cancel(record.id)
+        else:
+            cleanup_submission_payload(record.submission_payload)
+    if not store.delete(record.id):
+        raise not_found(task_id)
+    return record
+
+
+@dataclass
+class _RefreshLock:
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    users: int = 0
+    refreshed: bool = False
+
+
+_refresh_locks: dict[str, _RefreshLock] = {}
+
+
+@asynccontextmanager
+async def _task_refresh_lock(task_id: str) -> AsyncIterator[_RefreshLock]:
+    entry = _refresh_locks.get(task_id)
+    if entry is None:
+        entry = _refresh_locks[task_id] = _RefreshLock()
+    entry.users += 1
+    try:
+        async with entry.lock:
+            yield entry
+    finally:
+        entry.users -= 1
+        if entry.users == 0:
+            del _refresh_locks[task_id]
 
 
 async def refresh(record: TaskRecord, *, force: bool = False) -> TaskRecord:
+    async with _task_refresh_lock(record.id) as entry:
+        current = store.get(record.id) or record
+        # Never poll a replacement attempt on behalf of a stale request.
+        if current.upstream_task_id != record.upstream_task_id:
+            return current
+        # Overlapping non-forced requests share a poll even if it was still running.
+        if entry.refreshed and not force:
+            return current
+        updated = await _refresh_locked(current, force=force)
+        entry.refreshed = True
+        return updated
+
+
+async def _refresh_locked(record: TaskRecord, *, force: bool) -> TaskRecord:
     if record.submission_status == "failed" or record.error_code == TASK_EXPIRED_CODE:
         return record
-    if record.status == "failed" and is_tiktok_dispatch_ticket_expired(
-        record.error_code, record.error_message
+    if not force and (
+        record.status == "failed" or (record.status == "succeeded" and record.video_url)
     ):
-        if not force:
-            return record
-    elif (
+        return record
+    if (
         record.status == "failed"
+        and not is_tiktok_dispatch_ticket_expired(
+            record.error_code, record.error_message
+        )
         and isinstance(client, BrowserPoolClient)
         and (
             client.is_terminal_daily_quota_error(
@@ -511,14 +561,6 @@ async def refresh(record: TaskRecord, *, force: bool = False) -> TaskRecord:
             )
         )
     ):
-        return record
-    if (
-        not force
-        and record.status == "failed"
-        and record.error_code == UPSTREAM_UNAVAILABLE_CODE
-    ):
-        return record
-    if not force and record.status in {"succeeded", "failed"} and record.video_url:
         return record
     if record.submission_status in {"queued", "submitting"}:
         return record
@@ -550,6 +592,7 @@ async def refresh(record: TaskRecord, *, force: bool = False) -> TaskRecord:
             return store.get(record.id) or record
         if (
             exc.code == "task_not_found"
+            and record.status in {"queued", "running"}
             and record.upstream_task_id is not None
             and record.upstream_task_id.startswith("browser_")
             and record.submission_payload is not None
@@ -593,12 +636,9 @@ async def refresh(record: TaskRecord, *, force: bool = False) -> TaskRecord:
                     if submission_dispatcher is not None:
                         submission_dispatcher.wake()
                     return retried
-                current = store.get(record.id)
-                if current is not None:
-                    return current
-            failed = store.update(
-                record.id,
-                expected_upstream_task_id=record.upstream_task_id,
+                return store.get(record.id) or record
+            return _apply_refresh(
+                record,
                 status="failed",
                 progress=100,
                 error_code="browser_task_lost",
@@ -606,10 +646,7 @@ async def refresh(record: TaskRecord, *, force: bool = False) -> TaskRecord:
                     "The browser task state was lost before a durable upstream "
                     "task ID was captured"
                 ),
-                submission_payload=None,
             )
-            cleanup_submission_payload(record.submission_payload)
-            return failed
         if not is_tiktok_transient_error(exc):
             raise
         audit_event(
@@ -672,8 +709,10 @@ async def refresh(record: TaskRecord, *, force: bool = False) -> TaskRecord:
 
     # A dispatch timeout must retain its upstream error and never penalize the account.
     other_terminal_failure = upstream.status == "failed" and not dispatch_expired
-    if other_terminal_failure and is_tiktok_resource_unavailable(
-        upstream.error_code, upstream.error_message
+    if (
+        other_terminal_failure
+        and record.status in {"queued", "running"}
+        and is_tiktok_resource_unavailable(upstream.error_code, upstream.error_message)
     ):
         payload = dict(record.submission_payload or {})
         retry_count = int(payload.get("terminal_resource_unavailable_retries") or 0)
@@ -811,6 +850,7 @@ async def refresh(record: TaskRecord, *, force: bool = False) -> TaskRecord:
 
     if (
         other_terminal_failure
+        and record.status in {"queued", "running"}
         and record.submission_payload is not None
         and record.upstream_task_id is not None
         and record.account_id is not None
@@ -820,16 +860,6 @@ async def refresh(record: TaskRecord, *, force: bool = False) -> TaskRecord:
         payload = dict(record.submission_payload)
         retry_count = int(payload.get("terminal_rpm_retries") or 0)
         if retry_count < TERMINAL_RPM_MAX_RETRIES:
-            blocked_until = int(time.time()) + settings.sd2api_pool_rate_limit_cooldown
-            reason = upstream.error_message or upstream.error_code or "RPM limit"
-            store.update_subaccount(
-                record.account_id,
-                record.advertiser_id,
-                rate_limited_until=blocked_until,
-                rate_limit_reason=reason,
-                rate_limit_updated_at=int(time.time()),
-                last_error=reason,
-            )
             payload["terminal_rpm_retries"] = retry_count + 1
             retried = store.retry_submitted_task(
                 record.id,
@@ -837,6 +867,21 @@ async def refresh(record: TaskRecord, *, force: bool = False) -> TaskRecord:
                 payload=payload,
             )
             if retried is not None:
+                now = int(time.time())
+                blocked_until = now + settings.sd2api_pool_rate_limit_cooldown
+                reason = upstream.error_message or upstream.error_code or "RPM limit"
+                try:
+                    store.update_subaccount(
+                        record.account_id,
+                        record.advertiser_id,
+                        rate_limited_until=blocked_until,
+                        rate_limit_reason=reason,
+                        rate_limit_updated_at=now,
+                        last_error=reason,
+                    )
+                except KeyError:
+                    # A pruned subaccount can no longer be selected for the retry.
+                    pass
                 audit_event(
                     "warning",
                     "video",
@@ -868,17 +913,29 @@ async def refresh(record: TaskRecord, *, force: bool = False) -> TaskRecord:
         "error_message": upstream.error_message,
         "raw": upstream.raw,
     }
-    if upstream.status in {"succeeded", "failed"}:
-        changes["submission_payload"] = None
     if upstream.draft_id:
         changes["draft_id"] = upstream.draft_id
-    updated = store.update(
+    return _apply_refresh(record, **changes)
+
+
+def _apply_refresh(record: TaskRecord, **changes: Any) -> TaskRecord:
+    terminal = changes["status"] in {"succeeded", "failed"}
+    if terminal and changes["status"] != record.status:
+        changes["submission_payload"] = None
+    updated = store.try_update(
         record.id,
         expected_upstream_task_id=record.upstream_task_id,
-        require_active=record.status in {"queued", "running"},
+        expected_status=record.status,
         **changes,
     )
-    if updated.status in {"succeeded", "failed"}:
+    if updated is None:
+        return store.get(record.id) or record
+    if (
+        updated.status in {"succeeded", "failed"}
+        and updated.submission_payload is None
+        and updated.upstream_task_id == record.upstream_task_id
+        and record.submission_payload is not None
+    ):
         cleanup_submission_payload(record.submission_payload)
     if updated.status != record.status:
         if updated.status == "succeeded":
@@ -1540,7 +1597,9 @@ async def list_admin_tasks(
         async def refresh_one(record: TaskRecord) -> None:
             async with semaphore:
                 try:
-                    await refresh(record)
+                    current = store.get(record.id)
+                    if current is not None:
+                        await refresh(current)
                 except Exception as exc:
                     logger.warning("Could not refresh task %s: %s", record.id, exc)
 
@@ -1838,9 +1897,7 @@ async def list_seedance_videos(
     description=TASK_ID_COMPAT_DESCRIPTION,
 )
 async def delete_seedance_video(task_id: str) -> dict[str, Any]:
-    record = find_task(task_id)
-    if record is None or not store.delete(record.id):
-        raise not_found(task_id)
+    record = await _delete_video_task(task_id)
     return {"id": record.id, "deleted": True}
 
 
@@ -2207,16 +2264,7 @@ async def list_openai_videos(
     description=TASK_ID_COMPAT_DESCRIPTION,
 )
 async def delete_openai_video(video_id: str) -> dict[str, Any]:
-    record = find_task(video_id)
-    if record is None:
-        raise not_found(video_id)
-    if record.submission_payload:
-        if submission_dispatcher is not None:
-            await submission_dispatcher.cancel(record.id)
-        else:
-            cleanup_submission_payload(record.submission_payload)
-    if not store.delete(record.id):
-        raise not_found(video_id)
+    record = await _delete_video_task(video_id)
     return {"id": record.id, "object": "video.deleted", "deleted": True}
 
 
